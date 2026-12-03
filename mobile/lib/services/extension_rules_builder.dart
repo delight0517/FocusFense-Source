@@ -1,5 +1,7 @@
 import 'adult_domain_component_store.dart';
+import 'bedtime_slowdown_policy.dart';
 import '../models/rules_meta.dart';
+import '../pomodoro_app/models/scheduled_break_rule.dart';
 import '../utils/cold_turkey_rule_parser.dart';
 import '../utils/youtube_blocklist_parser.dart';
 import 'local_database.dart';
@@ -12,9 +14,11 @@ import 'mandatory_youtube_block_service.dart';
 import '../utils/numeric_suffix_evasion.dart';
 import 'windows_protection_mode_prefs.dart';
 import 'extension_guard_prefs.dart';
+import 'youtube_account_budget_service.dart';
 import 'youtube_budget_exemption_store.dart';
 import 'locale_controller.dart';
 import 'browser_performance_prefs.dart';
+import 'reward_delay_gate_service.dart';
 
 export 'builtin_block_domains.dart'
     show kDiagnosticBlockSentinelHost, kExtensionBuiltinBlockedDomains;
@@ -72,6 +76,10 @@ final class ExtensionRulesPayload {
     this.youtubeBudgetExemptions = const <Map<String, Object?>>[],
     this.locale = 'en',
     this.hideYoutubeResults,
+    this.hideNonExemptYoutube = false,
+    this.bedtimeSlowdownActive = false,
+    this.sleepLockActive = false,
+    this.bedtimeSlowdownPhase = 'inactive',
   });
 
   final List<String> blockedDomains;
@@ -82,6 +90,10 @@ final class ExtensionRulesPayload {
   final List<ExtensionSearchQueryRule> searchQueries;
   final bool precisionContentFilter;
   final bool? hideYoutubeResults;
+  final bool hideNonExemptYoutube;
+  final bool bedtimeSlowdownActive;
+  final bool sleepLockActive;
+  final String bedtimeSlowdownPhase;
   final int updatedAtMs;
 
   /// Original-case @handles (no @) for HKCU URLBlocklist patterns where the
@@ -135,7 +147,7 @@ final class ExtensionRulesPayload {
   );
 
   ExtensionRulesPayload withYoutubeFeedFiltering(bool enabled) =>
-      _copy(feedFiltering: precisionContentFilter && enabled);
+      _copy(feedFiltering: bedtimeSlowdownActive || (precisionContentFilter && enabled));
 
   ExtensionRulesPayload _copy({List<String>? domains, bool? feedFiltering}) {
     return ExtensionRulesPayload(
@@ -157,6 +169,10 @@ final class ExtensionRulesPayload {
       youtubeBudgetExemptions: youtubeBudgetExemptions,
       locale: locale,
       hideYoutubeResults: feedFiltering ?? hideYoutubeResults,
+      hideNonExemptYoutube: hideNonExemptYoutube,
+      bedtimeSlowdownActive: bedtimeSlowdownActive,
+      sleepLockActive: sleepLockActive,
+      bedtimeSlowdownPhase: bedtimeSlowdownPhase,
     );
   }
 
@@ -171,13 +187,18 @@ final class ExtensionRulesPayload {
     'blockedYoutubeVideoIds': blockedYoutubeVideoIds,
     'youtubeBudgetExemptions': youtubeBudgetExemptions,
     'focusfenseLocale': locale,
-    'precisionContentFilter': precisionContentFilter,
+    'precisionContentFilter': precisionContentFilter || bedtimeSlowdownActive,
     'hideSerp': precisionContentFilter,
-    'hideYoutubeResults': hideYoutubeResults ?? precisionContentFilter,
-    'hideYtHomeFeed': hasYoutubeChannelBlocks,
+    'hideYoutubeResults':
+        hideYoutubeResults ?? (precisionContentFilter || bedtimeSlowdownActive),
+    'hideNonExemptYoutube': hideNonExemptYoutube,
+    'bedtimeSlowdownActive': bedtimeSlowdownActive,
+    'sleepLockActive': sleepLockActive,
+    'bedtimeSlowdownPhase': bedtimeSlowdownPhase,
+    'hideYtHomeFeed': hasYoutubeChannelBlocks || bedtimeSlowdownActive,
     'hideImagesOnYoutube': false,
     'forceSafeSearch': forceSafeSearch,
-    'focusLocked': focusLocked,
+    'focusLocked': focusLocked || sleepLockActive,
     'protectionEnabled': protectionEnabled,
     'keywordRules': keywordRules.map((rule) => rule.toJson()).toList(),
     'updatedAtMs': updatedAtMs,
@@ -261,7 +282,10 @@ final class ExtensionRulesBuilder {
   }
 
   /// Schedule-aware rules (hosts file, coverage UI, “active now” probes).
-  static Future<ExtensionRulesPayload> buildActiveNow({DateTime? at}) async {
+  static Future<ExtensionRulesPayload> buildActiveNow({
+    DateTime? at,
+    List<ScheduledBreakRule>? sleepRulesForTesting,
+  }) async {
     final DateTime now = at ?? DateTime.now();
     final List<Map<String, Object?>> kws = await LocalDatabase.instance
         .keywordsActiveNow(now);
@@ -274,6 +298,7 @@ final class ExtensionRulesBuilder {
       keywordRows: kws,
       domainRows: doms,
       searchQueryRows: sq,
+      sleepRulesForTesting: sleepRulesForTesting,
     );
   }
 
@@ -283,22 +308,26 @@ final class ExtensionRulesBuilder {
   /// all enabled schedules made scheduled websites stay blocked outside hours.
   static Future<ExtensionRulesPayload> buildForBrowserEnforcement({
     DateTime? at,
-  }) => buildActiveNow(at: at);
+    List<ScheduledBreakRule>? sleepRulesForTesting,
+  }) => buildActiveNow(at: at, sleepRulesForTesting: sleepRulesForTesting);
 
   static Future<ExtensionRulesPayload> _assemblePayload({
     required DateTime now,
     required List<Map<String, Object?>> keywordRows,
     required List<Map<String, Object?>> domainRows,
     required List<Map<String, Object?>> searchQueryRows,
+    List<ScheduledBreakRule>? sleepRulesForTesting,
   }) async {
-    // Refresh focusEnabled from the lock schedule (trusted-time anchored, see
-    // lock_schedule_enforcement.dart) BEFORE reading meta, so a browser poll
-    // that lands exactly at the window boundary sees the current state
-    // instead of a stale one from the last periodic tick.
     await enforceLockScheduleIfNeeded();
     final RulesMeta meta = await LocalDatabase.instance.rulesMeta();
     final bool focusLocked = await LockPolicyService.instance
         .isEffectivelyLocked(meta);
+    final BedtimeSlowdownStatus slowdown = sleepRulesForTesting != null
+        ? BedtimeSlowdownPolicy.evaluate(rules: sleepRulesForTesting, now: now)
+        : await BedtimeSlowdownService.instance.evaluateNow(
+            at: now,
+            projectFiles: false,
+          );
     final List<String> mandatoryLines = await MandatoryYoutubeBlockService
         .instance
         .patterns();
@@ -368,6 +397,69 @@ final class ExtensionRulesBuilder {
       }
     }
 
+    final List<ExtensionKeywordRule> keywordRuleList = keywordRows
+        .where((row) => (row['enabled'] as int? ?? 0) == 1)
+        .map(
+          (row) => ExtensionKeywordRule(
+            pattern: (row['pattern'] as String? ?? '').trim(),
+            match: row['match_type'] as String? ?? 'contains',
+            action: row['action'] as String? ?? 'redact',
+            caseSensitive: (row['case_sensitive'] as int? ?? 0) == 1,
+          ),
+        )
+        .where((rule) => rule.pattern.isNotEmpty)
+        .toList();
+
+    // During bedtime Slow Down OR active Reward Delay Gate, block
+    // webtoon domains & keywords automatically and restrict YouTube cards/results
+    // to exempt educational keywords only.
+    final RewardDelayGateStatus rewardGate =
+        await RewardDelayGateService.instance.status();
+    final bool rewardBlockWebtoons =
+        rewardGate.gateActive && rewardGate.blockWebtoons;
+    final bool rewardBlockYoutube =
+        rewardGate.gateActive && rewardGate.blockGeneralYoutube;
+    if (slowdown.bedtimeSlowdownActive || rewardBlockWebtoons) {
+      for (final String h in BedtimeSlowdownPolicy.webtoonDomains) {
+        final String c = MacSystemBlockService.canonicalHost(h);
+        if (c.isNotEmpty) hosts.add(c);
+      }
+      final Set<String> existingPatterns = rawPatterns
+          .map((String e) => e.trim().toLowerCase())
+          .toSet();
+      for (final String kw in BedtimeSlowdownPolicy.webtoonKeywords) {
+        if (!existingPatterns.contains(kw.toLowerCase())) {
+          rawPatterns.add(kw);
+          keywordRuleList.add(
+            ExtensionKeywordRule(
+              pattern: kw,
+              match: 'contains',
+              action: 'redact',
+              caseSensitive: false,
+            ),
+          );
+        }
+      }
+    }
+
+    final List<Map<String, Object?>> storedExemptions =
+        await YoutubeBudgetExemptionStore.instance.listEntries();
+    final Map<String, Map<String, Object?>> mergedExemptions =
+        <String, Map<String, Object?>>{};
+    for (final Map<String, Object?> e in storedExemptions) {
+      final String k = '${e['kind'] ?? ''}:${e['value'] ?? ''}'.toLowerCase();
+      mergedExemptions[k] = e;
+    }
+    for (final String kw
+        in YoutubeAccountBudgetService.instance.cachedTitleKeywords) {
+      final String v = kw.trim().toLowerCase();
+      if (v.length < 2) continue;
+      mergedExemptions.putIfAbsent(
+        'titlekeyword:$v',
+        () => <String, Object?>{'kind': 'titleKeyword', 'value': v, 'label': kw},
+      );
+    }
+
     final List<String> blockedDomains = hosts.toList()..sort();
     final List<String> keywords = _expandKeywordsForExtension(rawPatterns);
     final bool precision = keywords.isNotEmpty || searchQueries.isNotEmpty;
@@ -388,31 +480,27 @@ final class ExtensionRulesBuilder {
       blockedDomains: blockedDomains,
       keywords: keywords,
       rawKeywords: rawPatterns,
-      keywordRules: keywordRows
-          .where((row) => (row['enabled'] as int? ?? 0) == 1)
-          .map(
-            (row) => ExtensionKeywordRule(
-              pattern: (row['pattern'] as String? ?? '').trim(),
-              match: row['match_type'] as String? ?? 'contains',
-              action: row['action'] as String? ?? 'redact',
-              caseSensitive: (row['case_sensitive'] as int? ?? 0) == 1,
-            ),
-          )
-          .where((rule) => rule.pattern.isNotEmpty)
-          .toList(),
+      keywordRules: keywordRuleList,
       searchQueries: searchQueries,
-      precisionContentFilter: precision,
+      precisionContentFilter:
+          precision || slowdown.bedtimeSlowdownActive || rewardBlockYoutube,
       updatedAtMs: now.millisecondsSinceEpoch,
       blockedYoutubeHandles: ytMeta.handles,
       blockedYoutubeChannelIds: ytMeta.channelIds,
       blockedYoutubeVideoIds: ytMeta.videoIds,
-      youtubeBudgetExemptions: await YoutubeBudgetExemptionStore.instance
-          .listEntries(),
+      youtubeBudgetExemptions: mergedExemptions.values.toList(),
       locale: LocaleController.instance.locale.languageCode,
       forceSafeSearch: meta.forceSafeSearch,
       numericStemHosts: stemHosts,
       adultNumericStemHosts: adultStemHosts,
       focusLocked: focusLocked,
+      hideYoutubeResults:
+          (slowdown.bedtimeSlowdownActive || rewardBlockYoutube) ? true : null,
+      hideNonExemptYoutube:
+          slowdown.bedtimeSlowdownActive || rewardBlockYoutube,
+      bedtimeSlowdownActive: slowdown.bedtimeSlowdownActive,
+      sleepLockActive: slowdown.sleepLockActive,
+      bedtimeSlowdownPhase: slowdown.phase,
     );
   }
 

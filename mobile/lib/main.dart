@@ -12,6 +12,7 @@ import 'enforcement/enforcement_bootstrap.dart';
 import 'enforcement/enforcement_controller.dart';
 import 'init_sqflite_desktop.dart';
 import 'localization/app_i18n.dart';
+import 'pomodoro_app/pomodoro_bootstrap.dart';
 import 'router/app_router.dart';
 import 'services/app_block_user_notice_service.dart';
 import 'services/app_force_restart_notice_service.dart';
@@ -33,6 +34,7 @@ import 'services/block_sync_service.dart';
 import 'services/windows_protection_mode_prefs.dart';
 import 'services/backup_service.dart';
 import 'services/brainwire_blocklist_sync_service.dart';
+import 'services/detox_slowdown_sync_service.dart';
 import 'services/crash_journal_service.dart';
 import 'services/app_lag_detector_service.dart';
 import 'services/browser_enforcement_readiness_service.dart';
@@ -85,6 +87,7 @@ import 'services/delayed_rule_removal_service.dart';
 import 'services/usage_ingest_server.dart';
 import 'services/usage_quota_enforcer_service.dart';
 import 'services/usage_tracking_service.dart';
+import 'services/youtube_account_budget_service.dart';
 import 'services/app_freeze_monitor.dart';
 import 'theme/app_theme.dart';
 import 'widgets/post_rebuild_activation_listener.dart';
@@ -121,6 +124,9 @@ Future<void> main(List<String> args) async {
   EnforcementController.instance.enabled = !protectionPaused;
   ensureSqfliteDesktopInitialized();
   await bootstrapEnforcementController();
+  if (!_isFlutterTest) {
+    await PomodoroBootstrap.preInitDbAndApi();
+  }
   try {
     final String tag = await BuildIdentityService.instance.summaryLine();
     AppLogger.instance.setLogTag(tag);
@@ -185,7 +191,7 @@ Future<void> main(List<String> args) async {
       if (Platform.isWindows &&
           !_isFlutterTest &&
           !_backgroundLaunch &&
-          !WindowsProtectionModePrefs.isProtectionExplicitlyOff) {
+          !WindowsProtectionModePrefs.shouldDeferOsHardening) {
         scheduleMicrotask(() {
           AutonomousApplyOrchestratorService.instance.scheduleOnLaunch(
             postRebuildLight: true,
@@ -308,6 +314,13 @@ class _VpnImageBlockerAppState extends State<VpnImageBlockerApp>
       windowManager.addListener(this);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(WindowsTrayController.instance.init());
+        if (mounted) {
+          unawaited(
+            PomodoroBootstrap.initialize(
+              ProviderScope.containerOf(context, listen: false),
+            ),
+          );
+        }
       });
     }
     if (!_isTestShell) {
@@ -366,7 +379,8 @@ class _VpnImageBlockerAppState extends State<VpnImageBlockerApp>
           // window vanishes — the "엉덩이 풀 본드" failure. 30 min tick, opens
           // Settings only when the ecosystem scan flags the current default as
           // problematic.
-          if (!_backgroundLaunch) {
+          if (!_backgroundLaunch &&
+              !WindowsProtectionModePrefs.shouldDeferOsHardening) {
             DefaultBrowserPromoterService.instance.start();
           }
         });
@@ -374,7 +388,7 @@ class _VpnImageBlockerAppState extends State<VpnImageBlockerApp>
     }
     if (Platform.isWindows &&
         !_isTestShell &&
-        !WindowsProtectionModePrefs.isProtectionExplicitlyOff) {
+        !WindowsProtectionModePrefs.shouldDeferOsHardening) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(_bootWindowsServicesStaggered());
       });
@@ -571,6 +585,8 @@ class _VpnImageBlockerAppState extends State<VpnImageBlockerApp>
     // Run BlueCloud sync only after backup auto-restore has made the local DB safe
     // to merge, so a fresh empty install can never overwrite the user's cloud list.
     BrainwireBlocklistSyncService.instance.startAutoSync();
+    YoutubeAccountBudgetService.instance.startAutoSync();
+    DetoxSlowdownSyncService.instance.startAutoSync();
     _backupPulseTimer?.cancel();
     _backupPulseTimer = Timer.periodic(const Duration(seconds: 120), (_) {
       unawaited(BackupService.instance.syncNow());
@@ -723,6 +739,8 @@ class _VpnImageBlockerAppState extends State<VpnImageBlockerApp>
       UsageTrackingService.instance.stop();
       UsageQuotaEnforcerService.instance.stop();
       UsageIngestServer.instance.stop();
+      YoutubeAccountBudgetService.instance.stopAutoSync();
+      DetoxSlowdownSyncService.instance.stopAutoSync();
       CursorAgentSnapshotService.instance.stop();
       BrowserBlockHealthMonitorService.instance.stop();
       UnprotectedBrowserKillGuardService.instance.stop();
@@ -854,21 +872,23 @@ class _VpnImageBlockerAppState extends State<VpnImageBlockerApp>
     return AnimatedBuilder(
       animation: _localeController,
       builder: (BuildContext context, Widget? child) {
-        return PostRebuildActivationListener(
-          child: SevereLagOverlay(
-            child: WindowsRebuildProgressOverlay(
-              child: MaterialApp.router(
-                title: 'Focus Fense',
-                debugShowCheckedModeBanner: false,
-                theme: Platform.isMacOS ? AppTheme.macDark() : AppTheme.light(),
-                routerConfig: _router,
-                locale: _localeController.locale,
-                supportedLocales: AppI18n.supportedLocales,
-                localizationsDelegates: const [
-                  GlobalMaterialLocalizations.delegate,
-                  GlobalCupertinoLocalizations.delegate,
-                  GlobalWidgetsLocalizations.delegate,
-                ],
+        return PomodoroOverlayWrapper(
+          child: PostRebuildActivationListener(
+            child: SevereLagOverlay(
+              child: WindowsRebuildProgressOverlay(
+                child: MaterialApp.router(
+                  title: 'Focus Fense',
+                  debugShowCheckedModeBanner: false,
+                  theme: Platform.isMacOS ? AppTheme.macDark() : AppTheme.light(),
+                  routerConfig: _router,
+                  locale: _localeController.locale,
+                  supportedLocales: AppI18n.supportedLocales,
+                  localizationsDelegates: const [
+                    GlobalMaterialLocalizations.delegate,
+                    GlobalCupertinoLocalizations.delegate,
+                    GlobalWidgetsLocalizations.delegate,
+                  ],
+                ),
               ),
             ),
           ),

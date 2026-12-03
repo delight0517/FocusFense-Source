@@ -27,6 +27,8 @@ import 'universal_browser_block_service.dart';
 import 'recent_site_events.dart';
 import 'usage_bucket_config_service.dart';
 import 'usage_quota_enforcer_service.dart';
+import 'youtube_account_budget_service.dart';
+import 'study_youtube_context_service.dart';
 
 /// Loopback HTTP endpoint so the bundled browser extension can POST
 /// `{ "host": "example.com", "seconds": 15 }` while this app is running.
@@ -34,13 +36,16 @@ final class UsageIngestServer {
   UsageIngestServer._()
     : _initialPort = kPort,
       _rulesProvider = null,
-      _runtimeEnabled = null;
+      _runtimeEnabled = null,
+      _youtubeBudgetService = null;
   UsageIngestServer.forTesting({
     required Future<ExtensionRulesPayload> Function(String?) rulesProvider,
     required bool Function(String?) runtimeEnabled,
+    YoutubeAccountBudgetService? youtubeBudgetService,
   }) : _initialPort = 0,
        _rulesProvider = rulesProvider,
-       _runtimeEnabled = runtimeEnabled;
+       _runtimeEnabled = runtimeEnabled,
+       _youtubeBudgetService = youtubeBudgetService;
   static final UsageIngestServer instance = UsageIngestServer._();
 
   static const int kPort = 17361;
@@ -48,6 +53,10 @@ final class UsageIngestServer {
   final int _initialPort;
   final Future<ExtensionRulesPayload> Function(String?)? _rulesProvider;
   final bool Function(String?)? _runtimeEnabled;
+  final YoutubeAccountBudgetService? _youtubeBudgetService;
+
+  YoutubeAccountBudgetService get _ytBudget =>
+      _youtubeBudgetService ?? YoutubeAccountBudgetService.instance;
 
   HttpServer? _server;
   int _boundPort = kPort;
@@ -141,7 +150,10 @@ final class UsageIngestServer {
     final HttpHeaders h = request.response.headers;
     h.add('Access-Control-Allow-Origin', '*');
     h.add('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    h.add('Access-Control-Allow-Headers', 'Content-Type');
+    h.add(
+      'Access-Control-Allow-Headers',
+      'Content-Type, X-3F-Client, X-FocusFense-Extension-Id, X-FocusFense-Extension-Origin',
+    );
 
     if (request.method == 'OPTIONS') {
       request.response.statusCode = HttpStatus.noContent;
@@ -156,6 +168,8 @@ final class UsageIngestServer {
       '/rules',
       '/youtube/check',
       '/youtube/channel-check',
+      '/youtube/budget/sync',
+      '/youtube/budget/policy',
     };
     if (!offReadableRoutes.contains(request.uri.path) &&
         !_runtimeEnabledForRequest(request)) {
@@ -554,6 +568,124 @@ final class UsageIngestServer {
       return;
     }
 
+    if (request.uri.path == '/youtube/budget/sync' &&
+        (request.method == 'GET' || request.method == 'POST')) {
+      try {
+        List<List<int>> incoming = const <List<int>>[];
+        if (request.method == 'POST') {
+          final String body = await utf8.decoder.bind(request).join();
+          final Object? decoded =
+              body.trim().isEmpty ? const <String, Object?>{} : jsonDecode(body);
+          if (decoded is! Map) throw const FormatException('not a map');
+          final Object? rawIvs = decoded['intervals'];
+          if (rawIvs is List) {
+            incoming = rawIvs
+                .whereType<List<dynamic>>()
+                .where((List<dynamic> e) => e.length >= 2 && e[0] is num && e[1] is num)
+                .map((List<dynamic> e) => <int>[(e[0] as num).toInt(), (e[1] as num).toInt()])
+                .toList();
+          }
+        }
+        final Map<String, Object?> res = await _ytBudget.syncWithCloud(
+          incomingWinIntervals: incoming,
+          forcePull: true,
+        );
+        if (request.method == 'GET') {
+          res['readOnly'] = true;
+        }
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode(res));
+      } catch (e) {
+        AppLogger.instance.warn('usage_ingest: /youtube/budget/sync err $e');
+        request.response.statusCode = HttpStatus.badRequest;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode(<String, Object?>{'ok': false, 'error': '$e'}));
+      }
+      await request.response.close();
+      return;
+    }
+
+    if (request.uri.path == '/youtube/budget/policy' &&
+        (request.method == 'GET' || request.method == 'POST')) {
+      try {
+        final Map<String, Object?> policyRes =
+            await _ytBudget.getPolicyResponse(_boundPort);
+        if (request.method == 'POST') {
+          policyRes['changed'] = false;
+        }
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode(policyRes));
+      } catch (e) {
+        request.response.statusCode = HttpStatus.badRequest;
+      }
+      await request.response.close();
+      return;
+    }
+
+    if (request.method == 'POST' &&
+        (request.uri.path == '/youtube/budget/lease' ||
+            request.uri.path == '/youtube/budget/extension-lease')) {
+      try {
+        final String body = await utf8.decoder.bind(request).join();
+        final Object? decoded = jsonDecode(body);
+        if (decoded is! Map) throw const FormatException('not a map');
+        final String deviceId = '${decoded['deviceId'] ?? ''}'.trim();
+        final String requestId = '${decoded['requestId'] ?? ''}'.trim();
+        if (deviceId.isEmpty || requestId.isEmpty) {
+          throw const FormatException('missing deviceId/requestId');
+        }
+        final Map<String, Object?> lease = await _ytBudget.requestPlaybackLease(
+          deviceId: deviceId,
+          requestId: requestId,
+        );
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode(lease));
+      } catch (e) {
+        request.response.statusCode = HttpStatus.badRequest;
+      }
+      await request.response.close();
+      return;
+    }
+
+    if (request.method == 'POST' &&
+        (request.uri.path == '/youtube/budget/lease/report' ||
+            request.uri.path == '/youtube/budget/extension-lease/report')) {
+      try {
+        final String body = await utf8.decoder.bind(request).join();
+        final Object? decoded = jsonDecode(body);
+        if (decoded is! Map) throw const FormatException('not a map');
+        final String deviceId = '${decoded['deviceId'] ?? ''}'.trim();
+        final String grantId = '${decoded['grantId'] ?? ''}'.trim();
+        final String reportId = '${decoded['reportId'] ?? ''}'.trim();
+        if (deviceId.isEmpty || grantId.isEmpty || reportId.isEmpty) {
+          throw const FormatException('missing lease report ids');
+        }
+        final List<List<int>> intervals = <List<int>>[];
+        if (decoded['intervals'] is List) {
+          for (final Object? item in decoded['intervals'] as List<dynamic>) {
+            if (item is List && item.length >= 2 && item[0] is num && item[1] is num) {
+              intervals.add(<int>[(item[0] as num).toInt(), (item[1] as num).toInt()]);
+            }
+          }
+        }
+        final Map<String, Object?> report = await _ytBudget.reportPlaybackLease(
+          deviceId: deviceId,
+          grantId: grantId,
+          reportId: reportId,
+          intervals: intervals,
+        );
+        if (report['ok'] == true && report['accepted'] == true) {
+          await StudyYoutubeContextService.instance.acceptPlaybackIntervals(intervals);
+        }
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode(report));
+      } catch (e) {
+        request.response.statusCode = HttpStatus.badRequest;
+      }
+      await request.response.close();
+      return;
+    }
+
     if (request.method == 'POST' && request.uri.path == '/ingest') {
       try {
         final String body = await utf8.decoder.bind(request).join();
@@ -618,6 +750,9 @@ final class UsageIngestServer {
           subject,
           seconds,
         );
+        if (YoutubeAccountBudgetService.isCountableYoutubeHost(host)) {
+          unawaited(_ytBudget.recordIngestSeconds(seconds: seconds));
+        }
         RecentSiteEvents.instance.record(host, seconds: seconds);
         BlockActivityLogService.instance.recordBrowserVisit(
           host,

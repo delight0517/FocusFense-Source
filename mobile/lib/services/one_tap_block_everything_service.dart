@@ -569,7 +569,7 @@ final class OneTapBlockEverythingService {
               await NumericApexHostsGapHealerService.instance.healIfNeeded(
                 reason: 'one_tap_numeric_hosts_dns',
                 force: true,
-                allowElevatedHosts: true,
+                allowElevatedHosts: false,
               );
           if (report.reason == 'skipped' &&
               report.message.toLowerCase().contains('실행')) {

@@ -12,6 +12,25 @@ enum ChatScheduleMode { block, limit }
 
 enum ChatScheduleChangeSafety { stronger, weaker, ambiguous }
 
+final class ChatResolvedAppTarget {
+  const ChatResolvedAppTarget({
+    required this.displayName,
+    required this.exeName,
+    this.chromeAppId,
+  });
+
+  final String displayName;
+  final String exeName;
+  final String? chromeAppId;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'displayName': displayName,
+    'exeName': exeName,
+    if (chromeAppId != null && chromeAppId!.isNotEmpty)
+      'chromeAppId': chromeAppId,
+  };
+}
+
 final class ChatUsageBudgetPolicy {
   const ChatUsageBudgetPolicy({
     required this.enabled,
@@ -55,6 +74,7 @@ final class ChatScheduleIntent {
     this.resetExisting = false,
     this.usageBudgetTargetsApp = false,
     this.appNameHints = const <String>[],
+    this.resolvedAppTargets = const <ChatResolvedAppTarget>[],
     this.youtubeBudgetExemption = false,
     this.removeYoutubeBudgetExemption = false,
     this.listYoutubeBudgetExemptions = false,
@@ -95,6 +115,7 @@ final class ChatScheduleIntent {
   /// `'kakaotalk'`) — see [ChatScheduleIntentParser] dictionary and
   /// [ChatScheduleApplyService]'s app-target lookup.
   final List<String> appNameHints;
+  final List<ChatResolvedAppTarget> resolvedAppTargets;
   final bool youtubeBudgetExemption;
   final bool removeYoutubeBudgetExemption;
   final bool listYoutubeBudgetExemptions;
@@ -141,6 +162,9 @@ final class ChatScheduleIntent {
     'resetExisting': resetExisting,
     'usageBudgetTargetsApp': usageBudgetTargetsApp,
     'appNameHints': appNameHints,
+    'resolvedAppTargets': resolvedAppTargets
+        .map((ChatResolvedAppTarget a) => a.toJson())
+        .toList(),
     'youtubeBudgetExemption': youtubeBudgetExemption,
     'removeYoutubeBudgetExemption': removeYoutubeBudgetExemption,
     'listYoutubeBudgetExemptions': listYoutubeBudgetExemptions,

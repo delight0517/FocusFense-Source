@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 
 import '../data/chromium_derivative_browsers.dart';
 import '../data/browser_extension_asset_manifest.dart';
+import 'app_logger.dart';
 import 'browser_extension_export_service.dart';
 import 'chrome_install_discovery_service.dart';
 import 'extension_guard_prefs.dart';
@@ -51,18 +52,46 @@ abstract final class ChromeLoadExtensionLauncher {
   // @incident: extension-export-destroys-last-good — never merge unverified
   // source files over the installed payload, or delete its retired fallback.
   static Future<String> mirrorExtensionFolder(String sourceFolder) async {
+    final String programData =
+        Platform.environment['ProgramData'] ?? r'C:\ProgramData';
+    final String managedPayload = p.join(
+      programData,
+      'SixVPNBlocker',
+      'chrome_blocker',
+    );
+    if (p.equals(
+      p.normalize(p.absolute(sourceFolder)),
+      p.normalize(p.absolute(managedPayload)),
+    )) {
+      // ChromeExtensionPayloadService selects this path only after verifying
+      // it is a newer payload signed with FocusFense's pinned extension key.
+      return sourceFolder;
+    }
     if (p.equals(
       p.normalize(p.absolute(sourceFolder)),
       p.normalize(p.absolute(stableChromeExtDir)),
     )) {
-      await BrowserExtensionExportService.exportSignedChromiumPackage(
-        browserId: 'chrome',
-        folder: sourceFolder,
-      );
+      try {
+        await BrowserExtensionExportService.exportSignedChromiumPackage(
+          browserId: 'chrome',
+          folder: sourceFolder,
+        );
+      } catch (error) {
+        if (!BrowserExtensionExportService.isSignedPackageSourceMismatch(
+          error,
+        )) {
+          rethrow;
+        }
+        AppLogger.instance.warn(
+          'chrome_payload: loading validated unpacked folder without a '
+          'mismatched pinned signed package',
+          error: error,
+        );
+      }
       return sourceFolder;
     }
-    // Canonical bundled assets and their matching signed package are the source
-    // of truth, including when a legacy Downloads folder was selected.
+    // Refresh the canonical bundled payload, keeping signed packages attached
+    // only when their file hashes match the loose extension assets.
     return BrowserExtensionExportService.exportVerifiedChromiumPayload(
       browserId: 'chrome',
       assetPaths: BrowserExtensionAssetManifest.chrome,

@@ -2,12 +2,17 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
 #include <flutter/flutter_view_controller.h>
 
+#include <cstdint>
 #include <memory>
 
 #include "win32_window.h"
 #include "game_budget_overlay.h"
+#include "pomodoro_mini_overlay.h"
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
@@ -32,6 +37,12 @@ class FlutterWindow : public Win32Window {
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<GameBudgetOverlay> game_budget_overlay_;
+  std::unique_ptr<PomodoroMiniOverlay> pomodoro_mini_overlay_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      system_power_channel_;
+  int64_t last_system_suspend_at_ms_ = 0;
+  int64_t last_system_resume_at_ms_ = 0;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
+

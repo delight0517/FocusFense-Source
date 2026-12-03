@@ -50,6 +50,11 @@ final class ActiveAppBlockRegistryService {
           context: AppBlockContext(
             source: AppBlockSource.schedule,
             scheduleLabels: <String>[if (win != null) win.name else '스케줄'],
+            conditionTitle: win?.name ?? '활성 스케줄',
+            conditionSummary: win == null
+                ? '이 앱이 현재 활성 스케줄의 차단 목록에 포함되어 있습니다.'
+                : '등록된 차단 시간이 현재 적용 중입니다.',
+            scheduleWindow: win?.activeWindow,
             endsAt: win?.endsAt,
           ),
         );
@@ -134,6 +139,7 @@ final class ActiveAppBlockRegistryService {
       final List<Map<String, Object?>> slots = await LocalDatabase.instance
           .slotsForSchedule(id);
       int? endMinute;
+      final List<String> activeRanges = <String>[];
       for (final Map<String, Object?> slot in slots) {
         if ((slot['day'] as int?) != today) continue;
         final int st = slot['start_minute']! as int;
@@ -142,18 +148,36 @@ final class ActiveAppBlockRegistryService {
             ? true
             : minuteOfDay >= st && minuteOfDay < en;
         if (hit) {
+          final String dayLabel = _weekdayLabel(today);
+          activeRanges.add('$dayLabel ${_formatMinute(st)}–${_formatMinute(en)}');
           endMinute = endMinute == null
               ? en
               : (en > endMinute ? en : endMinute);
         }
       }
       endMinute ??= _legacyEndMinute(s, minuteOfDay);
+      if (activeRanges.isEmpty && endMinute != null) {
+        activeRanges.add(
+          '${_weekdayLabel(today)} ${_formatMinute(s['start_minute']! as int)}–${_formatMinute(endMinute)}',
+        );
+      }
       out[id] = _ScheduleWindow(
         name: name,
         endsAt: endMinute == null ? null : _endDateTime(now, endMinute),
+        activeWindow: activeRanges.isEmpty ? null : activeRanges.join(' · '),
       );
     }
     return out;
+  }
+
+  static String _weekdayLabel(int weekday) =>
+      const <String>['월', '화', '수', '목', '금', '토', '일'][weekday.clamp(0, 6).toInt()];
+
+  static String _formatMinute(int minute) {
+    final int bounded = minute.clamp(0, 1440).toInt();
+    final int hour = bounded ~/ 60;
+    final int mins = bounded % 60;
+    return '${hour.toString().padLeft(2, '0')}:${mins.toString().padLeft(2, '0')}';
   }
 
   int? _legacyEndMinute(Map<String, Object?> s, int minuteOfDay) {
@@ -170,7 +194,7 @@ final class ActiveAppBlockRegistryService {
 
   DateTime _endDateTime(DateTime now, int endMinute) {
     if (endMinute >= 1440) {
-      return DateTime(now.year, now.month, now.day, 23, 59);
+      return DateTime(now.year, now.month, now.day + 1);
     }
     return DateTime(
       now.year,
@@ -183,7 +207,8 @@ final class ActiveAppBlockRegistryService {
 }
 
 final class _ScheduleWindow {
-  const _ScheduleWindow({required this.name, this.endsAt});
+  const _ScheduleWindow({required this.name, this.endsAt, this.activeWindow});
   final String name;
   final DateTime? endsAt;
+  final String? activeWindow;
 }

@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -15,6 +17,7 @@ import 'app_logger.dart';
 import 'browser_app_allowlist_service.dart';
 import 'block_activity_log_service.dart';
 import 'default_browser_promoter_service.dart';
+import 'game_daily_budget_service.dart';
 import 'own_kill_ledger.dart';
 import 'windows_hidden_process.dart';
 
@@ -49,6 +52,83 @@ final class WindowsAppBlockService {
 
   /// Prevent repeated taskkill storms for the same target.
   static const Duration _killCooldown = Duration(seconds: 9);
+
+
+  static const Set<String> _kKnownGameExes = <String>{
+    'robloxplayerbeta.exe',
+    'sc2.exe',
+    'sc2_x64.exe',
+    'battle.net.exe',
+    'agent.exe',
+    'steam.exe',
+    'steamwebhelper.exe',
+    'epicgameslauncher.exe',
+    'minecraft.exe',
+    'valorant.exe',
+    'valorant-win64-shipping.exe',
+    'riotclientservices.exe',
+    'league of legends.exe',
+    'leagueclient.exe',
+    'cs2.exe',
+    'dota2.exe',
+    'overwatch.exe',
+    'genshinimpact.exe',
+    'starrail.exe',
+    'eldenring.exe',
+    'palworld-win64-shipping.exe',
+  };
+
+  static const List<String> _kGameExeSubstrings = <String>[
+    'robloxplayer',
+    'starcraft',
+    'sc2_',
+    'minecraft',
+    'valorant',
+    'leagueoflegends',
+    'league of legends',
+    'genshin',
+    'overwatch',
+    'fortnite',
+    'eldenring',
+    'palworld',
+  ];
+
+  /// Returns true only when [entry] targets a game executable/title.
+  /// Non-game apps (AI tools, readers, messengers, etc.) must NEVER be
+  /// force-terminated or IFEO-blocked — they are minimized so background
+  /// work continues uninterrupted.
+  static bool isGameBlockTarget(
+    ActiveAppBlockEntry entry, {
+    Set<String> extraGameExes = const <String>{},
+  }) {
+    final String exe = entry.app.exeName.trim().toLowerCase();
+    if (exe.isNotEmpty) {
+      if (extraGameExes.contains(exe) || _kKnownGameExes.contains(exe)) {
+        return true;
+      }
+      for (final String sub in _kGameExeSubstrings) {
+        if (exe.contains(sub)) return true;
+      }
+    }
+    final String meta = <String>[
+      entry.app.displayName,
+      entry.context.maintenanceTitle ?? '',
+      ...entry.context.scheduleLabels,
+    ].join(' ').toLowerCase();
+    if (meta.contains('게임') ||
+        meta.contains('game') ||
+        meta.contains('스타크래프트') ||
+        meta.contains('starcraft') ||
+        meta.contains('로블록스') ||
+        meta.contains('roblox') ||
+        meta.contains('minecraft') ||
+        meta.contains('battle.net')) {
+      return true;
+    }
+    return false;
+  }
+
+  Set<String> _cachedConfiguredGameExes = <String>{};
 
   static String _taskkillExe() {
     final String windir = Platform.environment['WINDIR'] ?? r'C:\Windows';
@@ -134,8 +214,10 @@ final class WindowsAppBlockService {
   ///     exclusion regardless of what a schedule says.
   static Map<String, String> ifeoEligibleDisplayNames(
     List<ActiveAppBlockEntry> entries,
-    Set<String> alwaysProtected,
-  ) {
+    Set<String> alwaysProtected, {
+    bool gamesOnly = false,
+    Set<String> extraGameExes = const <String>{},
+  }) {
     final Map<String, String> out = <String, String>{};
     for (final ActiveAppBlockEntry e in entries) {
       final BlockApp app = e.app;
@@ -143,6 +225,9 @@ final class WindowsAppBlockService {
       if (exe.isEmpty) continue;
       if (app.isPwa) continue;
       if (alwaysProtected.contains(exe)) continue;
+      if (gamesOnly && !isGameBlockTarget(e, extraGameExes: extraGameExes)) {
+        continue;
+      }
       out.putIfAbsent(
         exe,
         () => app.displayName.trim().isEmpty ? exe : app.displayName.trim(),
@@ -157,9 +242,15 @@ final class WindowsAppBlockService {
   Future<void> _syncIfeoSidecar() async {
     if (!Platform.isWindows) return;
     try {
+      final Set<String> gameExes = <String>{
+        ..._cachedConfiguredGameExes,
+        ...GameDailyBudgetService.instance.lockedTargets,
+      };
       final Map<String, String> eligible = ifeoEligibleDisplayNames(
         _entries,
         _alwaysProtected,
+        gamesOnly: true,
+        extraGameExes: gameExes,
       );
       final Map<String, String> reasons = <String, String>{};
       for (final ActiveAppBlockEntry e in _entries) {
@@ -214,6 +305,14 @@ final class WindowsAppBlockService {
         ) ==
         true;
     if (firefoxKeptOpen) _alwaysProtected.add('firefox.exe');
+    try {
+      final List<String> configured =
+          await GameDailyBudgetService.instance.configuredTargets();
+      _cachedConfiguredGameExes = configured
+          .map((String e) => e.trim().toLowerCase())
+          .where((String e) => e.isNotEmpty)
+          .toSet();
+    } catch (_) {}
     _entries = entries
         .where(
           (ActiveAppBlockEntry e) =>
@@ -301,10 +400,35 @@ final class WindowsAppBlockService {
           pidsByExe['firefox.exe']!,
         );
       }
+      if ((pidsByExe['robloxplayerbeta.exe'] ?? const <int>{}).isNotEmpty) {
+        pidsByExe['robloxplayerbeta.exe'] = await _nonSanctuaryRobloxPids(
+          pidsByExe['robloxplayerbeta.exe']!,
+        );
+      }
 
+      final Set<String> gameExes = <String>{
+        ..._cachedConfiguredGameExes,
+        ...GameDailyBudgetService.instance.lockedTargets,
+      };
       final Set<String> killedExes = <String>{};
+      final Set<String> minimizedExes = <String>{};
       for (final ActiveAppBlockEntry entry in plainBlocks) {
         final BlockApp app = entry.app;
+        final bool isGame = isGameBlockTarget(entry, extraGameExes: gameExes);
+        if (!isGame) {
+          if (app.exeName.isNotEmpty) {
+            final Set<int> pids =
+                pidsByExe[app.exeName.toLowerCase()] ?? const <int>{};
+            if (pids.isNotEmpty && minimizedExes.add(app.exeName)) {
+              await _minimizeByPids(
+                pids,
+                imageName: app.exeName,
+                entry: entry,
+              );
+            }
+          }
+          continue;
+        }
         if (app.exeName.isEmpty) {
           final String? t = app.windowTitleMatch?.trim();
           if (t != null && t.isNotEmpty) {
@@ -402,48 +526,147 @@ final class WindowsAppBlockService {
   /// "launch". See the `@incident: firefox_background_task_false_block`
   /// comment at the call site for why this exists. Fails open (returns
   /// [pids] unchanged) if the command-line probe itself fails, so a probe
+  static const String _sanctuaryPlaceId = '87849381901583';
+  final Map<int, bool> _sanctuaryPidCache = <int, bool>{};
+  DateTime? _sanctuaryCacheAt;
+
+  Future<Map<int, String>> _readCommandLinesByExe(String exeName) async {
+    final String windir = Platform.environment['WINDIR'] ?? r'C:\Windows';
+    final String wmic = p.join(windir, 'System32', 'wbem', 'WMIC.exe');
+    if (!await File(wmic).exists()) return const <int, String>{};
+    final ProcessResult res = await windowsRunHidden(wmic, <String>[
+      'process',
+      'where',
+      "name='$exeName'",
+      'get',
+      'ProcessId,CommandLine',
+      '/format:list',
+    ]);
+    if (res.exitCode != 0) return const <int, String>{};
+    final String stdout = (res.stdout ?? '').toString();
+    final Map<int, String> cmdByPid = <int, String>{};
+    int pid = 0;
+    final StringBuffer cmd = StringBuffer();
+    void flushBlock() {
+      if (pid > 0) cmdByPid[pid] = cmd.toString();
+      pid = 0;
+      cmd.clear();
+    }
+
+    for (final String raw in stdout.split(RegExp(r'\r?\n'))) {
+      final String line = raw.trim();
+      if (line.isEmpty) {
+        flushBlock();
+        continue;
+      }
+      final int eq = line.indexOf('=');
+      if (eq <= 0) continue;
+      final String key = line.substring(0, eq).trim();
+      final String val = line.substring(eq + 1).trim();
+      if (key == 'ProcessId') {
+        pid = int.tryParse(val) ?? 0;
+      } else if (key == 'CommandLine') {
+        cmd.write(val);
+      }
+    }
+    flushBlock();
+    return cmdByPid;
+  }
+
+  /// Inspects the newest Roblox Player log (`%LOCALAPPDATA%\Roblox\logs\*_Player_*.log`)
+  /// to detect whether the user joined Sanctuary (`87849381901583`) or switched
+  /// inside Roblox to another general game. Returns `null` before any join event.
+  Future<bool?> _classifyLatestRobloxLog() async {
+    try {
+      final String localApp =
+          Platform.environment['LOCALAPPDATA'] ?? '';
+      if (localApp.isEmpty) return null;
+      final Directory logsDir = Directory(p.join(localApp, 'Roblox', 'logs'));
+      if (!await logsDir.exists()) return null;
+      File? newest;
+      DateTime? newestTime;
+      await for (final FileSystemEntity ent in logsDir.list(followLinks: false)) {
+        if (ent is! File) continue;
+        final String name = p.basename(ent.path).toLowerCase();
+        if (!name.endsWith('.log') || !name.contains('_player_')) continue;
+        final FileStat st = await ent.stat();
+        if (newestTime == null || st.modified.isAfter(newestTime)) {
+          newestTime = st.modified;
+          newest = ent;
+        }
+      }
+      if (newest == null) return null;
+      final List<String> lines = await newest.readAsLines();
+      final int start = lines.length > 300 ? lines.length - 300 : 0;
+      for (int i = lines.length - 1; i >= start; i--) {
+        final String low = lines[i].toLowerCase();
+        if (low.contains('creating client process:')) continue;
+        if (low.contains('client:disconnect') ||
+            low.contains('places/mobile.rbxl')) {
+          return null;
+        }
+        final RegExpMatch? joinMatch = RegExp(
+          r'joining game\b.*?\bplace\s+(\d+)',
+        ).firstMatch(low);
+        if (joinMatch != null) {
+          return joinMatch.group(1) == _sanctuaryPlaceId;
+        }
+        final RegExpMatch? idMatch = RegExp(
+          r'placeid[:=]\s*(\d+)',
+        ).firstMatch(low);
+        if (idMatch != null) {
+          return idMatch.group(1) == _sanctuaryPlaceId;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Returns `true` when [pid] is on the Roblox login/home screen (not in a
+  /// game yet) or running FocusFence's Sanctuary (`87849381901583`), and
+  /// returns `false` only when the user actually joins another Roblox game.
+  Future<bool> isFocusFenceSanctuaryPid(int pid) async {
+    if (!Platform.isWindows || pid <= 0) return false;
+    final DateTime now = DateTime.now();
+    if (_sanctuaryCacheAt != null &&
+        now.difference(_sanctuaryCacheAt!) < const Duration(seconds: 2) &&
+        _sanctuaryPidCache.containsKey(pid)) {
+      return _sanctuaryPidCache[pid]!;
+    }
+    try {
+      final bool? logActive = await _classifyLatestRobloxLog();
+      final bool exempt = logActive ?? true;
+      _sanctuaryPidCache[pid] = exempt;
+      _sanctuaryCacheAt = now;
+      return exempt;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<Set<int>> _nonSanctuaryRobloxPids(Set<int> pids) async {
+    try {
+      final bool? logActive = await _classifyLatestRobloxLog();
+      if (logActive == false) {
+        // User actually joined a non-Sanctuary Roblox game: enforce block/limit.
+        _sanctuaryPidCache.clear();
+        return pids;
+      }
+      for (final int p in pids) {
+        _sanctuaryPidCache[p] = true;
+      }
+      return const <int>{};
+    } catch (_) {
+      return const <int>{};
+    }
+  }
+
   /// error never blocks a real enforcement kill.
   Future<Set<int>> _foregroundFirefoxPids(Set<int> pids) async {
     try {
-      final String windir = Platform.environment['WINDIR'] ?? r'C:\Windows';
-      final String wmic = p.join(windir, 'System32', 'wbem', 'WMIC.exe');
-      if (!await File(wmic).exists()) return pids;
-      final ProcessResult res = await windowsRunHidden(wmic, <String>[
-        'process',
-        'where',
-        "name='firefox.exe'",
-        'get',
-        'ProcessId,CommandLine',
-        '/format:list',
-      ]);
-      if (res.exitCode != 0) return pids;
-      final String stdout = (res.stdout ?? '').toString();
-      final Map<int, String> cmdByPid = <int, String>{};
-      int pid = 0;
-      final StringBuffer cmd = StringBuffer();
-      void flushBlock() {
-        if (pid > 0) cmdByPid[pid] = cmd.toString();
-        pid = 0;
-        cmd.clear();
-      }
-
-      for (final String raw in stdout.split(RegExp(r'\r?\n'))) {
-        final String line = raw.trim();
-        if (line.isEmpty) {
-          flushBlock();
-          continue;
-        }
-        final int eq = line.indexOf('=');
-        if (eq <= 0) continue;
-        final String key = line.substring(0, eq).trim();
-        final String val = line.substring(eq + 1).trim();
-        if (key == 'ProcessId') {
-          pid = int.tryParse(val) ?? 0;
-        } else if (key == 'CommandLine') {
-          cmd.write(val);
-        }
-      }
-      flushBlock();
+      final Map<int, String> cmdByPid =
+          await _readCommandLinesByExe('firefox.exe');
+      if (cmdByPid.isEmpty) return pids;
       final Set<int> foreground = <int>{};
       for (final int candidate in pids) {
         final String cl = (cmdByPid[candidate] ?? '').toLowerCase();
@@ -535,6 +758,47 @@ final class WindowsAppBlockService {
     return procId == blockId;
   }
 
+
+  /// Minimizes all visible, non-minimized top-level windows belonging to [pids]
+  /// without terminating the process, so background work continues uninterrupted.
+  Future<int> _minimizeByPids(
+    Set<int> pids, {
+    required String imageName,
+    required ActiveAppBlockEntry entry,
+  }) async {
+    if (pids.isEmpty || !Platform.isWindows) return 0;
+    final int minimizedCount = minimizeVisibleWindowsForPids(pids);
+    if (minimizedCount <= 0) return 0;
+    final String key = 'min:${imageName.toLowerCase()}';
+    if (_allowKillNow(key)) {
+      final String name = entry.app.displayName.trim().isNotEmpty
+          ? entry.app.displayName.trim()
+          : imageName;
+      BlockActivityLogService.instance.record(
+        kind: BlockActivityKind.protection,
+        message: '스케줄 앱 최소화: $name (백그라운드 작업 유지)',
+        data: <String, Object?>{
+          'exe': imageName,
+          'label': name,
+          'minimizedWindows': minimizedCount,
+        },
+        debounceKey: 'app_min_$imageName',
+      );
+      AppBlockUserNoticeService.instance.notifyAppLaunchBlocked(
+        appDisplayName: '$name (최소화됨 · 백그라운드 유지)',
+        context: entry.context,
+        debounceKey: 'popup_min_$imageName',
+      );
+    }
+    return minimizedCount;
+  }
+
+  /// Exposed for unit/integration verification on Windows.
+  static int minimizeVisibleWindowsForPids(Set<int> pids) {
+    if (pids.isEmpty || !Platform.isWindows) return 0;
+    return _Win32WindowMinimizer.minimizeByPids(pids);
+  }
+
   Future<void> _killByExe(
     String imageName, {
     required ActiveAppBlockEntry entry,
@@ -577,6 +841,7 @@ final class WindowsAppBlockService {
         AppBlockUserNoticeService.instance.notifyBrowserKilledWithReason(
           browserOrAppDisplayName: name,
           reasonKo: _reasonForEntry(entry),
+          context: entry.context,
           debounceKey: 'popup_exe_$imageName',
         );
         // If the killed exe is the OS default browser, the next web link
@@ -649,6 +914,7 @@ final class WindowsAppBlockService {
             ? entry.app.displayName.trim()
             : titleSubstring,
         reasonKo: _reasonForEntry(entry),
+        context: entry.context,
         debounceKey: 'popup_title_${titleSubstring.hashCode}',
       );
       // Browser window titles ("Google Chrome", "Mozilla Firefox" …)
@@ -711,6 +977,7 @@ final class WindowsAppBlockService {
         AppBlockUserNoticeService.instance.notifyBrowserKilledWithReason(
           browserOrAppDisplayName: name,
           reasonKo: _reasonForEntry(entry),
+          context: entry.context,
           debounceKey: 'popup_browser_${entry.app.exeName}',
         );
         // PID-set kill targets browser child processes — surface the
@@ -744,32 +1011,35 @@ final class WindowsAppBlockService {
   /// Human-readable cause for the desktop popup, e.g.
   /// "스케줄 'Internet Browser' 차단 (해제 21:30)" or "빠른 차단".
   String _reasonForEntry(ActiveAppBlockEntry entry) {
-    final AppBlockContext c = entry.context;
-    final String labels = c.scheduleLabels
-        .where((String s) => s.trim().isNotEmpty)
-        .join(', ');
-    String base;
-    switch (c.source) {
-      case AppBlockSource.schedule:
-        base = labels.isNotEmpty ? "스케줄 '$labels' 차단" : '활성 스케줄에 의한 차단';
-      case AppBlockSource.quickBlock:
-        base = labels.isNotEmpty ? '빠른 차단 ($labels)' : '빠른 차단';
-      case AppBlockSource.maintenance:
-        base = c.maintenanceTitle?.trim().isNotEmpty == true
-            ? '유지보수: ${c.maintenanceTitle}'
-            : '유지보수 작업 중 차단';
+    final AppBlockContext context = entry.context;
+    final String title = context.conditionTitle?.trim() ?? '';
+    final String summary = context.conditionSummary?.trim() ?? '';
+    final String window = context.scheduleWindow?.trim() ?? '';
+    final String release = context.releaseText?.trim() ?? '';
+    final String base = title.isNotEmpty
+        ? title
+        : switch (context.source) {
+            AppBlockSource.schedule => context.scheduleLabels.isEmpty
+                ? '등록 스케줄'
+                : context.scheduleLabels.join(', '),
+            AppBlockSource.quickBlock => '빠른 차단',
+            AppBlockSource.maintenance =>
+              context.maintenanceTitle?.trim().isNotEmpty == true
+                  ? context.maintenanceTitle!.trim()
+                  : 'Focus Fense 작업',
+          };
+    final List<String> lines = <String>[base];
+    if (summary.isNotEmpty) lines.add(summary);
+    if (window.isNotEmpty) lines.add('적용 시간: $window');
+    if (release.isNotEmpty) {
+      lines.add(release);
+    } else if (context.endsAt != null) {
+      final DateTime end = context.endsAt!;
+      lines.add(
+        '해제 예정: ${end.hour.toString().padLeft(2, '0')}:${end.minute.toString().padLeft(2, '0')}',
+      );
     }
-    final DateTime? end = c.endsAt;
-    if (end != null) {
-      final String hh = end.hour.toString().padLeft(2, '0');
-      final String mm = end.minute.toString().padLeft(2, '0');
-      base = '$base — $hh:$mm 해제';
-    }
-    final String tagLine = c.tagLineKo;
-    if (tagLine.isNotEmpty) {
-      base = '$base · 원인 태그: $tagLine';
-    }
-    return base;
+    return lines.join('\n');
   }
 
   bool _allowKillNow(String key) {
@@ -915,4 +1185,105 @@ class _BrowserProcess {
   final int pid;
   final String exeName;
   final String commandLine;
+}
+
+typedef _EnumWindowsProcNative = Int32 Function(IntPtr hwnd, IntPtr lParam);
+typedef _EnumWindowsNative = Int32 Function(
+  Pointer<NativeFunction<_EnumWindowsProcNative>> lpEnumFunc,
+  IntPtr lParam,
+);
+typedef _EnumWindowsDart = int Function(
+  Pointer<NativeFunction<_EnumWindowsProcNative>> lpEnumFunc,
+  int lParam,
+);
+typedef _IsWindowVisibleNative = Int32 Function(IntPtr hwnd);
+typedef _IsWindowVisibleDart = int Function(int hwnd);
+typedef _IsIconicNative = Int32 Function(IntPtr hwnd);
+typedef _IsIconicDart = int Function(int hwnd);
+typedef _GetWindowThreadProcessIdNative = Uint32 Function(
+  IntPtr hwnd,
+  Pointer<Uint32> lpdwProcessId,
+);
+typedef _GetWindowThreadProcessIdDart = int Function(
+  int hwnd,
+  Pointer<Uint32> lpdwProcessId,
+);
+typedef _PostMessageWNative = Int32 Function(
+  IntPtr hwnd,
+  Uint32 msg,
+  IntPtr wParam,
+  IntPtr lParam,
+);
+typedef _PostMessageWDart = int Function(
+  int hwnd,
+  int msg,
+  int wParam,
+  int lParam,
+);
+typedef _ShowWindowAsyncNative = Int32 Function(IntPtr hwnd, Int32 nCmdShow);
+typedef _ShowWindowAsyncDart = int Function(int hwnd, int nCmdShow);
+
+abstract final class _Win32WindowMinimizer {
+  static const int _wmSysCommand = 0x0112;
+  static const int _scMinimize = 0xF020;
+  static const int _swMinimize = 6;
+
+  static final DynamicLibrary _user32 = DynamicLibrary.open('user32.dll');
+  static final _EnumWindowsDart _enumWindows = _user32
+      .lookupFunction<_EnumWindowsNative, _EnumWindowsDart>('EnumWindows');
+  static final _IsWindowVisibleDart _isWindowVisible = _user32
+      .lookupFunction<_IsWindowVisibleNative, _IsWindowVisibleDart>(
+        'IsWindowVisible',
+      );
+  static final _IsIconicDart _isIconic = _user32
+      .lookupFunction<_IsIconicNative, _IsIconicDart>('IsIconic');
+  static final _GetWindowThreadProcessIdDart _getWindowThreadProcessId =
+      _user32.lookupFunction<
+        _GetWindowThreadProcessIdNative,
+        _GetWindowThreadProcessIdDart
+      >('GetWindowThreadProcessId');
+  static final _PostMessageWDart _postMessageW = _user32
+      .lookupFunction<_PostMessageWNative, _PostMessageWDart>('PostMessageW');
+  static final _ShowWindowAsyncDart _showWindowAsync = _user32
+      .lookupFunction<_ShowWindowAsyncNative, _ShowWindowAsyncDart>(
+        'ShowWindowAsync',
+      );
+
+  static Set<int> _activePids = const <int>{};
+  static final List<int> _matchedHwnds = <int>[];
+
+  static int _enumCallback(int hwnd, int lParam) {
+    if (_isWindowVisible(hwnd) == 0 || _isIconic(hwnd) != 0) {
+      return 1;
+    }
+    final Pointer<Uint32> pidPtr = calloc<Uint32>();
+    try {
+      _getWindowThreadProcessId(hwnd, pidPtr);
+      if (_activePids.contains(pidPtr.value)) {
+        _matchedHwnds.add(hwnd);
+      }
+    } finally {
+      calloc.free(pidPtr);
+    }
+    return 1;
+  }
+
+  static int minimizeByPids(Set<int> pids) {
+    _activePids = pids;
+    _matchedHwnds.clear();
+    final Pointer<NativeFunction<_EnumWindowsProcNative>> cb =
+        Pointer.fromFunction<_EnumWindowsProcNative>(_enumCallback, 0);
+    _enumWindows(cb, 0);
+    int count = 0;
+    for (final int hwnd in _matchedHwnds) {
+      final int posted = _postMessageW(hwnd, _wmSysCommand, _scMinimize, 0);
+      final int shown = _showWindowAsync(hwnd, _swMinimize);
+      if (posted != 0 || shown != 0) {
+        count += 1;
+      }
+    }
+    _activePids = const <int>{};
+    _matchedHwnds.clear();
+    return count;
+  }
 }

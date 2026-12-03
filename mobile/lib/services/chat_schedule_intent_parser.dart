@@ -4,7 +4,10 @@ final class ChatScheduleIntentParser {
   ChatScheduleIntentParser._();
   static final ChatScheduleIntentParser instance = ChatScheduleIntentParser._();
 
-  ChatScheduleIntent parse(String rawMessage) {
+  ChatScheduleIntent parse(
+    String rawMessage, {
+    List<ChatResolvedAppTarget> resolvedApps = const <ChatResolvedAppTarget>[],
+  }) {
     final String message = rawMessage.trim();
     if (message.isEmpty) {
       throw const FormatException('명령을 입력해주세요.');
@@ -52,11 +55,16 @@ final class ChatScheduleIntentParser {
     final List<int> weekdays = _extractWeekdays(compact);
     final ({int start, int end, bool always}) window = _extractWindow(message);
     final List<String> appNameHints = _extractAppNameHints(message);
+    final List<ChatResolvedAppTarget> resolved = _mergeResolvedApps(
+      message: message,
+      explicit: resolvedApps,
+      appNameHints: appNameHints,
+    );
     final ({int burst, int refill})? appInterval = _extractAppIntervalBudget(
       compact,
     );
     final bool usageBudgetTargetsApp =
-        appNameHints.isNotEmpty && appInterval != null;
+        (appNameHints.isNotEmpty || resolved.isNotEmpty) && appInterval != null;
     final ChatScheduleMode mode = usageBudgetTargetsApp
         ? ChatScheduleMode.limit
         : _detectMode(compact);
@@ -81,11 +89,13 @@ final class ChatScheduleIntentParser {
         _extractScheduleName(message) ??
         (compact.contains('유튜브뮤직') ? 'YouTube Music' : null);
     final String proposedName =
-        nameHint ?? _defaultScheduleName(category, domains, keywords);
+        nameHint ?? _defaultScheduleName(category, domains, keywords, resolved);
 
     double confidence = 0.2;
     if (category != null) confidence += 0.25;
-    if (domains.isNotEmpty || keywords.isNotEmpty) confidence += 0.25;
+    if (domains.isNotEmpty || keywords.isNotEmpty || resolved.isNotEmpty) {
+      confidence += 0.25;
+    }
     if (!window.always || compact.contains('매일') || compact.contains('평일')) {
       confidence += 0.15;
     }
@@ -98,7 +108,8 @@ final class ChatScheduleIntentParser {
     if (category == null &&
         domains.isEmpty &&
         keywords.isEmpty &&
-        appNameHints.isEmpty) {
+        appNameHints.isEmpty &&
+        resolved.isEmpty) {
       throw const FormatException('막을 대상이 필요합니다. 예: "평일 9시-18시 SNS 막아줘"');
     }
 
@@ -120,6 +131,7 @@ final class ChatScheduleIntentParser {
       resetExisting: resetExisting,
       usageBudgetTargetsApp: usageBudgetTargetsApp,
       appNameHints: appNameHints,
+      resolvedAppTargets: resolved,
     );
   }
 
@@ -132,6 +144,50 @@ final class ChatScheduleIntentParser {
   /// Recognizes a small dictionary of app names by keyword — enough for the
   /// "카카오톡 밤에... 10분마다 3분만" style commands. Extend this map as more
   /// apps need chat-driven interval limits.
+  static List<ChatResolvedAppTarget> _mergeResolvedApps({
+    required String message,
+    required List<ChatResolvedAppTarget> explicit,
+    required List<String> appNameHints,
+  }) {
+    final Map<String, ChatResolvedAppTarget> out =
+        <String, ChatResolvedAppTarget>{};
+    void put(ChatResolvedAppTarget t) {
+      final String exe = t.exeName.trim().toLowerCase();
+      if (exe.isEmpty) return;
+      out.putIfAbsent(
+        exe,
+        () => ChatResolvedAppTarget(
+          displayName: t.displayName.trim().isEmpty ? exe : t.displayName.trim(),
+          exeName: exe.endsWith('.exe') ? exe : '$exe.exe',
+          chromeAppId: t.chromeAppId,
+        ),
+      );
+    }
+
+    for (final ChatResolvedAppTarget item in explicit) {
+      put(item);
+    }
+    final RegExp exeToken = RegExp(
+      r'\b([a-z0-9._-]{2,64}\.exe)\b',
+      caseSensitive: false,
+    );
+    for (final RegExpMatch m in exeToken.allMatches(message)) {
+      final String exe = (m.group(1) ?? '').trim().toLowerCase();
+      if (exe.isEmpty) continue;
+      put(ChatResolvedAppTarget(displayName: exe, exeName: exe));
+    }
+    if (appNameHints.contains('kakaotalk') &&
+        !out.containsKey('kakaotalk.exe')) {
+      put(
+        const ChatResolvedAppTarget(
+          displayName: '카카오톡',
+          exeName: 'kakaotalk.exe',
+        ),
+      );
+    }
+    return out.values.toList();
+  }
+
   static List<String> _extractAppNameHints(String message) {
     final Set<String> out = <String>{};
     if (RegExp(
@@ -410,6 +466,7 @@ final class ChatScheduleIntentParser {
     ChatScheduleCategory? category,
     List<String> domains,
     List<String> keywords,
+    List<ChatResolvedAppTarget> resolved,
   ) {
     if (category != null) {
       switch (category) {
@@ -431,6 +488,7 @@ final class ChatScheduleIntentParser {
     }
     if (domains.isNotEmpty) return domains.first;
     if (keywords.isNotEmpty) return keywords.first;
+    if (resolved.isNotEmpty) return resolved.first.displayName;
     return 'Chat Schedule';
   }
 }

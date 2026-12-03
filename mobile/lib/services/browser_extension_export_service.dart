@@ -40,6 +40,11 @@ final class BrowserExtensionExportService {
   // @reference: uBlock Origin Lite 2026.1012.1545 — reconcile a validated
   // persisted state at startup; original implementation, no upstream code copied.
   // @incident: extension-export-destroys-last-good — stage before replacing.
+  static bool isSignedPackageSourceMismatch(Object error) {
+    return error is FormatException &&
+        error.message.toString().startsWith('Signed package source differs:');
+  }
+
   static Future<String> exportVerifiedChromiumPayload({
     required String browserId,
     required List<String> assetPaths,
@@ -76,11 +81,20 @@ final class BrowserExtensionExportService {
           flush: true,
         );
       }
-      await exportSignedChromiumPackage(
-        browserId: browserId,
-        folder: stage.path,
-        bundle: assets,
-      );
+      try {
+        await exportSignedChromiumPackage(
+          browserId: browserId,
+          folder: stage.path,
+          bundle: assets,
+        );
+      } catch (error) {
+        if (!isSignedPackageSourceMismatch(error)) rethrow;
+        AppLogger.instance.warn(
+          'chrome_payload: signed package does not match bundled loose files; '
+          'publishing unpacked extension only and preserving signed checks',
+          error: error,
+        );
+      }
       if (await Directory(target).exists()) {
         await Directory(target).rename(backup);
         oldFolder = true;
@@ -91,8 +105,11 @@ final class BrowserExtensionExportService {
       }
       await stage.rename(target);
       newFolder = true;
-      await File('${stage.path}.crx').rename('$target.crx');
-      newCrx = true;
+      final File stagedCrx = File('${stage.path}.crx');
+      if (await stagedCrx.exists()) {
+        await stagedCrx.rename('$target.crx');
+        newCrx = true;
+      }
       // Retain the prior verified payload for recovery; never delete it here.
       return target;
     } catch (_) {

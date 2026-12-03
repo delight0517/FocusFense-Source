@@ -1,15 +1,76 @@
 import 'dart:convert';
-import 'chatgpt_sign_in_service.dart';
+import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
-/// Optional OpenAI API integration for schedule-language interpretation.
+import 'ai_account_router_client.dart';
+import 'ai_router_schedule_interpreter.dart';
+import 'chatgpt_sign_in_service.dart';
+import 'ff_agent_context_reader.dart';
+
+/// AI integration for FocusFence schedule interpretation and AI Account Router.
 ///
-/// Uses official SIWC local-client OAuth or a user-supplied OpenAI API key.
+/// Prefers the local AI Account Router (bundled or installed in
+/// `%LOCALAPPDATA%\Programs\AIAccountRouter`), and falls back to official
+/// OpenAI OAuth or a user-supplied OpenAI API key.
 final class ChatGptPlanService {
   ChatGptPlanService._();
   static final ChatGptPlanService instance = ChatGptPlanService._();
+
+  final AiAccountRouterClient _router = AiAccountRouterClient(
+    preferences: _ScheduleRouterPreferences(),
+    readServiceLocator: _readRouterLocator,
+    startRouter: startLocalRouter,
+    timeout: const Duration(seconds: 60),
+  );
+
+  /// Resolves the installed or bundled AI Account Router directory, if present.
+  static Future<String?> findInstalledRouterRoot() async {
+    if (!Platform.isWindows) return null;
+    final String exeDir = File(Platform.resolvedExecutable).parent.path;
+    final String? local = Platform.environment['LOCALAPPDATA'];
+    final List<String> candidates = <String>[
+      '$exeDir\\AIAccountRouter',
+      if (local != null && local.isNotEmpty) '$local\\Programs\\AIAccountRouter',
+    ];
+    for (final String dir in candidates) {
+      if (await File('$dir\\bin\\server.js').exists()) {
+        return dir;
+      }
+    }
+    return null;
+  }
+
+  /// Starts the local AI Account Router service cleanly using its private node runtime.
+  static Future<void> startLocalRouter() async {
+    if (!Platform.isWindows) return;
+    final String? workDir = await findInstalledRouterRoot();
+    if (workDir == null) return;
+    final String serverJs = '$workDir\\bin\\server.js';
+    final String privateNode = '$workDir\\runtime\\node.exe';
+    final String executable = await File(privateNode).exists()
+        ? privateNode
+        : 'node';
+    await Process.start(
+      executable,
+      <String>[serverJs],
+      workingDirectory: workDir,
+      mode: ProcessStartMode.detached,
+      runInShell: false,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+  }
+
+  static Future<Map<String, Object?>?> _readRouterLocator() async {
+    final String? local = Platform.environment['LOCALAPPDATA'];
+    if (local == null || local.isEmpty) return null;
+    final File file = File('$local/AIAccountRouter/service.json');
+    if (!await file.exists() || await file.length() > 65536) return null;
+    final dynamic value = jsonDecode(await file.readAsString());
+    return value is Map ? Map<String, Object?>.from(value) : null;
+  }
 
   static const String _apiKeyStorageKey = 'focus_fense_openai_api_key_v1';
   static const String _legacyOAuthStorageKey =
@@ -17,16 +78,80 @@ final class ChatGptPlanService {
   static const String _baseUrl = 'https://api.openai.com/v1';
   static const FlutterSecureStorage _secure = FlutterSecureStorage();
 
-  Future<bool> get hasConnection async =>
-      await ChatGptSignInService.instance.isConnected || await hasApiKey;
+  AiRouterConnection get currentRouterConnection => _router.connection;
+  Uri? get currentRouterEndpoint => _router.endpoint;
+
+  static String _requestFailure(int statusCode, String body) {
+    String? code;
+    String? type;
+    String? message;
+    try {
+      final Object? decoded = jsonDecode(body);
+      if (decoded is Map) {
+        final Object? error = decoded['error'];
+        if (error is Map) {
+          code = error['code']?.toString();
+          type = error['type']?.toString();
+          message = error['message']?.toString();
+        }
+      }
+    } catch (_) {
+      // Use the status-based message below for non-JSON gateway responses.
+    }
+
+    final String cleanedDetail = (message ?? '')
+        .trim()
+        .replaceAll(
+          RegExp(r'Bearer\s+\S+', caseSensitive: false),
+          'Bearer [숨김]',
+        )
+        .replaceAll(
+          RegExp(r'sk-[a-z0-9_-]{8,}', caseSensitive: false),
+          '[키 숨김]',
+        )
+        .replaceAll(RegExp(r'\s+'), ' ');
+    final String? detail = cleanedDetail.isEmpty
+        ? null
+        : cleanedDetail.length > 280
+        ? '${cleanedDetail.substring(0, 280)}…'
+        : cleanedDetail;
+    final String? reason = (code ?? '').trim().isNotEmpty
+        ? code!.trim()
+        : (type ?? '').trim().isNotEmpty
+        ? type!.trim()
+        : null;
+    if (statusCode == 429) {
+      if (reason != null) {
+        return 'OpenAI 사용 한도 응답 (429, $reason)${detail == null ? '' : ': $detail'}';
+      }
+      return 'OpenAI 요청 한도에 도달했습니다 (429).';
+    }
+    if (statusCode == 401 || statusCode == 403) {
+      return 'OpenAI 인증 또는 권한 응답 ($statusCode)${reason == null ? '' : ' · $reason'}${detail == null ? '' : ': $detail'}';
+    }
+    if (detail != null || reason != null) {
+      final String label = reason == null ? '' : ' · $reason';
+      final String text = detail ?? '요청을 처리하지 못했습니다.';
+      return 'OpenAI 요청 오류 ($statusCode$label): $text';
+    }
+    return 'OpenAI 요청 실패 ($statusCode).';
+  }
+
+  Future<bool> get hasConnection async {
+    final AiRouterConnection connection = await _router.connect();
+    if (connection == AiRouterConnection.connected) return true;
+    return await ChatGptSignInService.instance.isConnected || await hasApiKey;
+  }
+
+  Future<AiRouterConnection> connectRouter() =>
+      _router.connect(userInitiated: true);
+  Future<void> disconnectRouter() => _router.disconnect();
 
   Future<bool> get hasApiKey async {
     final String? key = await _secure.read(key: _apiKeyStorageKey);
     return key != null && key.trim().isNotEmpty;
   }
 
-  /// Validate against the public API before replacing the saved credential.
-  /// The key stays in the OS secure store and is never logged or synced.
   Future<void> setApiKey(String value) async {
     final String key = value.trim();
     if (key.isEmpty) throw ArgumentError('OpenAI API 키를 입력해주세요.');
@@ -46,9 +171,49 @@ final class ChatGptPlanService {
 
   Future<void> signOut() async {
     await _secure.delete(key: _apiKeyStorageKey);
-    // Remove only the obsolete, unsupported local OAuth session; it is never
-    // sent to OpenAI or used by this supported API-key integration.
     await _secure.delete(key: _legacyOAuthStorageKey);
+  }
+
+  Future<MiniOnlyChatAgentResult> runScheduleAgent({
+    required String message,
+    required String recentConversation,
+    required String currentSchedule,
+    void Function(String stepSentence)? onProgress,
+    FfAgentContextReader? contextReader,
+  }) async {
+    final AiRouterScheduleInterpreter agent = AiRouterScheduleInterpreter(
+      _router,
+      contextReader: contextReader,
+    );
+    AiRouterConnection connection = await _router.connect();
+    if (connection != AiRouterConnection.connected) {
+      connection = await _router.connect(userInitiated: true);
+    }
+    if (connection == AiRouterConnection.connected) {
+      return agent.runAgent(
+        message: message,
+        recentConversation: recentConversation,
+        currentSchedule: currentSchedule,
+        onProgress: onProgress,
+      );
+    }
+    if (connection == AiRouterConnection.disconnected) {
+      throw StateError('AIRouter 연결이 해제되어 있습니다. 다시 연결해주세요.');
+    }
+    final String? planToken = await ChatGptSignInService.instance.accessToken();
+    final String? apiKey =
+        planToken ?? await _secure.read(key: _apiKeyStorageKey);
+    if (apiKey == null || apiKey.trim().isEmpty) {
+      throw StateError('AI Account Router 또는 ChatGPT / API 키를 연결해 주세요.');
+    }
+    return agent.runAgent(
+      message: message,
+      recentConversation: recentConversation,
+      currentSchedule: currentSchedule,
+      onProgress: onProgress,
+      sendOverride: (List<Map<String, String>> messages) =>
+          _sendOpenAiResponses(apiKey: apiKey, planToken: planToken, messages: messages),
+    );
   }
 
   Future<String> normalizeScheduleRequest({
@@ -56,19 +221,28 @@ final class ChatGptPlanService {
     required String recentConversation,
     required String currentSchedule,
   }) async {
-    final String? planToken = await ChatGptSignInService.instance.accessToken();
-    final String? apiKey =
-        planToken ?? await _secure.read(key: _apiKeyStorageKey);
-    if (apiKey == null || apiKey.trim().isEmpty) {
-      throw StateError('먼저 ChatGPT 로그인 또는 OpenAI API 연결을 해주세요.');
+    final MiniOnlyChatAgentResult res = await runScheduleAgent(
+      message: message,
+      recentConversation: recentConversation,
+      currentSchedule: currentSchedule,
+    );
+    if (res.commandText != null && res.commandText!.isNotEmpty) {
+      return '[REPLY:ko] ${res.replyText}\n[COMMAND] ${res.commandText}';
     }
+    return '[REPLY:ko] ${res.replyText}';
+  }
 
+  Future<String> _sendOpenAiResponses({
+    required String apiKey,
+    required String? planToken,
+    required List<Map<String, String>> messages,
+  }) async {
     final http.Response catalog = await http.get(
       Uri.parse('$_baseUrl/models'),
       headers: <String, String>{'Authorization': 'Bearer $apiKey'},
     );
     if (catalog.statusCode != 200) {
-      throw StateError('OpenAI 모델 목록을 읽지 못했습니다 (${catalog.statusCode}).');
+      throw StateError(_requestFailure(catalog.statusCode, catalog.body));
     }
     final dynamic catalogJson = jsonDecode(catalog.body);
     final List<dynamic> data = catalogJson is Map
@@ -96,6 +270,14 @@ final class ChatGptPlanService {
       throw StateError('사용 가능한 스케줄 해석 모델을 찾지 못했습니다.');
     }
 
+    final String instructions = messages
+        .where((Map<String, String> m) => m['role'] == 'system')
+        .map((Map<String, String> m) => m['content'] ?? '')
+        .join('\n\n');
+    final List<Map<String, String>> turns = messages
+        .where((Map<String, String> m) => m['role'] != 'system')
+        .toList();
+
     final http.Request request = http.Request(
       'POST',
       Uri.parse('$_baseUrl/responses'),
@@ -108,14 +290,13 @@ final class ChatGptPlanService {
       'model': model,
       'store': false,
       'stream': true,
-      'instructions':
-          '''You interpret natural-language requests for Focus Fense schedules.
-Return exactly one concise, standalone Korean command that the app's local schedule parser can understand. Preserve the user's requested targets, days, times, durations, and schedule name. Use explicit weekdays and 24-hour times when known. Never invent missing values. If required information is missing, return one short Korean clarification question prefixed with "질문:". Do not claim a schedule was applied. The app will show a preview and require the user to apply it.''',
-      'input': <String>[
-        if (currentSchedule.isNotEmpty) '현재 편집 중인 스케줄: $currentSchedule',
-        if (recentConversation.isNotEmpty) '최근 대화:\n$recentConversation',
-        '새 요청: $message',
-      ].join('\n\n'),
+      if (instructions.isNotEmpty) 'instructions': instructions,
+      'input': turns
+          .map(
+            (Map<String, String> m) =>
+                '[${m['role'] == 'assistant' ? 'Assistant' : 'User'}]\n${m['content'] ?? ''}',
+          )
+          .join('\n\n'),
     });
     final client = http.Client();
     final buffer = StringBuffer();
@@ -126,7 +307,10 @@ Return exactly one concise, standalone Korean command that the app's local sched
           .timeout(const Duration(seconds: 30));
       if (response.statusCode != 200) {
         throw StateError(
-          'OpenAI 요청 실패 (${response.statusCode}). 연결 및 사용 한도를 확인해주세요.',
+          _requestFailure(
+            response.statusCode,
+            await response.stream.bytesToString(),
+          ),
         );
       }
       await for (final line
@@ -142,7 +326,7 @@ Return exactly one concise, standalone Korean command that the app's local sched
           buffer.write(event['delta'] ?? '');
         }
         if (event['type'] == 'response.completed') completed = true;
-        if ([
+        if (<String>[
           'response.failed',
           'response.incomplete',
           'error',
@@ -154,11 +338,31 @@ Return exactly one concise, standalone Korean command that the app's local sched
     } finally {
       client.close();
     }
-    final text = buffer.toString().trim();
-    if (text.isEmpty) throw StateError('AI 응답에서 텍스트를 받지 못했습니다.');
-    if (text.startsWith('질문:')) {
-      throw FormatException(text.substring('질문:'.length).trim());
+    return buffer.toString().trim();
+  }
+}
+
+/// Only non-secret consumer connection state; provider accounts remain Router's.
+final class _ScheduleRouterPreferences implements AiRouterPreferences {
+  static const _key = 'ff_schedule_airouter_connection_v1';
+
+  @override
+  Future<Map<String, Object?>> read() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_key);
+    if (raw == null) return {};
+    final value = jsonDecode(raw);
+    if (value is! Map) {
+      throw const FormatException('Invalid AIRouter preferences');
     }
-    return text;
+    return Map<String, Object?>.from(value);
+  }
+
+  @override
+  Future<void> write(Map<String, Object?> value) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.setString(_key, jsonEncode(value))) {
+      throw StateError('AIRouter 연결 상태를 저장하지 못했습니다.');
+    }
   }
 }

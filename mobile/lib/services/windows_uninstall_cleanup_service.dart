@@ -21,6 +21,10 @@ final class WindowsUninstallCleanupService {
     'SixVPNBrowserGuard',
     'SixVPNTier3Watchdog',
     'SixVPNBlockerElevatedMaintain',
+    'FocusFense_UnmanagedChromiumGuard',
+    'FocusFense_AiParityDaemon',
+    'FocusFense_AIClassExemptionSync',
+    'FocusFense Notion Feedback Signal Listener',
   ];
 
   Future<WindowsUninstallCleanupResult> prepare() async {

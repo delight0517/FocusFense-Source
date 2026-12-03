@@ -78,6 +78,10 @@ class AppControlContract {
         'type': ['domain', 'keyword'],
         'value': 'nonempty string, max 2048 chars',
       },
+      'rule.replace.schedule': {
+        'oldPattern': 'exact active keyword pattern to replace after the FF delay',
+        'newPattern': 'replacement pattern, max 2048 characters',
+      },
       'rule.remove': {
         'type': ['domain', 'keyword'],
         'value': 'exact normalized host or exact keyword pattern',
@@ -151,6 +155,7 @@ class AppControlContract {
       'quickBlock.testLease.begin' => {'durationMinutes', 'debugOverride'},
       'quickBlock.testLease.end' => {'debugOverride'},
       'rule.add' => {'type', 'value'},
+      'rule.replace.schedule' => {'oldPattern', 'newPattern'},
       'rule.remove' => {'type', 'value', 'debugOverride'},
       'rule.setEnabled' => {'type', 'value', 'enabled', 'debugOverride'},
       'schedule.setEnabled' => {'scheduleId', 'enabled', 'debugOverride'},
@@ -254,6 +259,21 @@ class AppControlContract {
             args['debugOverride'] != true)) {
       throw const FormatException('Invalid authenticated test lease request');
     }
+    if (action == 'rule.replace.schedule') {
+      final Object? oldValue = args['oldPattern'];
+      final Object? newValue = args['newPattern'];
+      if (oldValue is! String ||
+          newValue is! String ||
+          oldValue.trim().isEmpty ||
+          newValue.trim().isEmpty ||
+          oldValue.length > 2048 ||
+          newValue.length > 2048 ||
+          oldValue.trim().toLowerCase() == newValue.trim().toLowerCase() ||
+          oldValue.contains(RegExp(r'[\x00-\x1f]')) ||
+          newValue.contains(RegExp(r'[\x00-\x1f]'))) {
+        throw const FormatException('Invalid scheduled keyword replacement');
+      }
+    }
     if ((action == 'rule.remove' || action == 'rule.setEnabled') &&
         (!['domain', 'keyword'].contains(args['type']) ||
             args['value'] is! String ||
@@ -313,3 +333,4 @@ class AppControlContract {
     return uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
   }
 }
+

@@ -1,5 +1,7 @@
 #include "flutter_window.h"
 
+#include "system_power_resume_bridge.h"
+
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -26,8 +28,42 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+
+  system_power_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "focus_fense/system_power",
+          &flutter::StandardMethodCodec::GetInstance());
+  system_power_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "lastSuspendAtMs") {
+          const int64_t recorded =
+              focus_fense::system_power::LatestSuspendAtMs();
+          if (recorded > last_system_suspend_at_ms_) {
+            last_system_suspend_at_ms_ = recorded;
+          }
+          result->Success(
+              flutter::EncodableValue(last_system_suspend_at_ms_));
+          return;
+        }
+        if (call.method_name() == "lastResumeAtMs") {
+          const int64_t recorded =
+              focus_fense::system_power::LatestResumeAtMs();
+          if (recorded > last_system_resume_at_ms_) {
+            last_system_resume_at_ms_ = recorded;
+          }
+          result->Success(
+              flutter::EncodableValue(last_system_resume_at_ms_));
+          return;
+        }
+        result->NotImplemented();
+      });
   game_budget_overlay_ = std::make_unique<GameBudgetOverlay>(
       flutter_controller_->engine()->messenger());
+  pomodoro_mini_overlay_ = std::make_unique<PomodoroMiniOverlay>(
+      flutter_controller_->engine()->messenger(), GetHandle());
   SetChildContent(flutter_controller_->view()->GetNativeWindow(),
                   !background_launch_);
 
@@ -45,6 +81,11 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (system_power_channel_) {
+    system_power_channel_->SetMethodCallHandler(nullptr);
+    system_power_channel_.reset();
+  }
+  pomodoro_mini_overlay_.reset();
   game_budget_overlay_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -57,6 +98,15 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (focus_fense::system_power::IsSuspendNotification(message, wparam)) {
+    last_system_suspend_at_ms_ =
+        focus_fense::system_power::CurrentUnixEpochMillis();
+  }
+  if (focus_fense::system_power::IsResumeNotification(message, wparam)) {
+    last_system_resume_at_ms_ =
+        focus_fense::system_power::CurrentUnixEpochMillis();
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -75,3 +125,4 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
 }
+

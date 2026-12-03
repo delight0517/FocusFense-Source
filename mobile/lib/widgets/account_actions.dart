@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:go_router/go_router.dart';
+import '../services/ai_account_router_client.dart';
 import '../services/chatgpt_plan_service.dart';
 import '../services/chatgpt_sign_in_service.dart';
 import 'brainwire_sync_settings_card.dart';
@@ -66,6 +67,7 @@ class AiConnectionDialog extends StatefulWidget {
 class _AiConnectionDialogState extends State<AiConnectionDialog> {
   final _key = TextEditingController();
   bool _busy = false, _plan = false, _api = false;
+  bool _routerConnected = false, _routerInstalled = false;
   String? _email, _error;
   @override
   void initState() {
@@ -75,11 +77,16 @@ class _AiConnectionDialogState extends State<AiConnectionDialog> {
 
   Future<void> _refresh() async {
     try {
+      final routerInstalled =
+          (await ChatGptPlanService.findInstalledRouterRoot()) != null;
+      final routerState = await ChatGptPlanService.instance.connectRouter();
       final plan = await ChatGptSignInService.instance.isConnected;
       final email = await ChatGptSignInService.instance.accountEmail;
       final api = await ChatGptPlanService.instance.hasApiKey;
       if (mounted) {
         setState(() {
+          _routerInstalled = routerInstalled;
+          _routerConnected = routerState == AiRouterConnection.connected;
           _plan = plan;
           _email = email;
           _api = api;
@@ -127,8 +134,49 @@ class _AiConnectionDialogState extends State<AiConnectionDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('AI와 대화해 차단 스케줄을 만들 수 있어요. 적용 전 미리보기를 확인합니다.'),
-            const SizedBox(height: 16),
+            const Text('AI와 대화해 차단 스케줄을 만들고, 포모도로/책 학습 AI까지 연결할 수 있어요.'),
+            const SizedBox(height: 14),
+            Text(
+              _routerConnected
+                  ? 'AI Account Router 연결됨 (로컬 127.0.0.1:18880)'
+                  : _routerInstalled
+                  ? 'AI Account Router 설치됨 (연결 대기)'
+                  : 'AI Account Router (내 AI 계정 라우터)',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              '내 AI 계정(Gemini·OpenAI·Codex 등)을 한 곳에 두고, 외부 앱에 키를 노출하지 않고 안전하게 공유합니다.',
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: _busy
+                      ? null
+                      : () => _run(() async {
+                          await ChatGptPlanService.startLocalRouter();
+                          await ChatGptPlanService.instance.connectRouter();
+                        }),
+                  icon: Icon(_routerConnected ? Icons.check_circle : Icons.hub),
+                  label: Text(_routerConnected ? '라우터 재연결' : '라우터 시작 및 연결'),
+                ),
+                if (_routerConnected)
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      final uri = ChatGptPlanService.instance.currentRouterEndpoint
+                              ?.resolve('/') ??
+                          Uri.parse('http://127.0.0.1:18880/');
+                      launchUrl(uri, mode: LaunchMode.externalApplication);
+                    },
+                    icon: const Icon(Icons.open_in_new, size: 16),
+                    label: const Text('라우터 계정 관리'),
+                  ),
+              ],
+            ),
+            const Divider(height: 24),
             Text(
               _plan ? 'ChatGPT 연결됨 · ${_email ?? '계정'}' : 'ChatGPT 계정',
               style: Theme.of(context).textTheme.titleSmall,

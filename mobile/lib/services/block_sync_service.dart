@@ -8,6 +8,7 @@ import '../enforcement/enforcement_layer.dart';
 import '../models/active_app_block_entry.dart';
 import '../models/block_app.dart';
 import 'app_logger.dart';
+import 'bedtime_slowdown_policy.dart';
 import 'block_activity_log_service.dart';
 import 'block_apply_prefs.dart';
 import 'local_database.dart';
@@ -21,7 +22,7 @@ import 'quick_block_session_service.dart';
 import 'windows_app_block_service.dart';
 import 'windows_game_app_aliases.dart';
 import 'game_daily_budget_service.dart';
-import 'locale_controller.dart';
+import 'reward_delay_gate_service.dart';
 import 'extension_rules_snapshot_service.dart';
 import 'universal_browser_block_service.dart';
 import 'windows_firewall_block_service.dart';
@@ -159,28 +160,133 @@ final class BlockSyncService {
         final List<String> quick = await QuickBlockSessionService.instance
             .activeAppExeNames();
         final Set<String> merged = <String>{...schedule, ...quick};
+        if (merged.any((String n) => n.toLowerCase().contains('roblox')) &&
+            await MacAppBlockService.instance.isSanctuaryRunning()) {
+          merged.removeWhere((String n) => n.toLowerCase().contains('roblox'));
+        }
         await MacAppBlockService.instance.setTargets(merged.toList());
       } else if (Platform.isWindows) {
         final List<ActiveAppBlockEntry> entries =
             await ActiveAppBlockRegistryService.instance.activeEntriesNow();
         final now = DateTime.now();
-        final quotaLabel = <String, String>{
-          'en': 'Daily game time limit', 'ko': '하루 게임 시간 한도',
-          'ja': '1日のゲーム時間上限', 'zh': '每日游戏时间上限',
-          'he': 'מגבלת זמן משחק יומית', 'ar': 'الحد اليومي لوقت اللعب',
-        }[LocaleController.instance.locale.languageCode] ?? 'Daily game time limit';
-        final gameEntries = GameDailyBudgetService.instance.lockedTargets.map(
+        final List<String> configuredGames =
+            await GameDailyBudgetService.instance.configuredTargets();
+        final BedtimeSlowdownStatus slowdown =
+            await BedtimeSlowdownService.instance.evaluateNow(
+              projectFiles: false,
+            );
+        final Map<String, Object?> gameBudgetStatus =
+            await GameDailyBudgetService.instance.status();
+        final List<String> gameBlockReasons = <String>[];
+        final List<String> releaseGuidance = <String>[];
+        if (slowdown.sleepLockActive) {
+          final DateTime? sleepStart = slowdown.sleepStart;
+          final DateTime? sleepEnd = slowdown.sleepEnd;
+          final String sleepWindow = sleepStart != null && sleepEnd != null
+              ? '${sleepStart.hour.toString().padLeft(2, '0')}:${sleepStart.minute.toString().padLeft(2, '0')}–${sleepEnd.hour.toString().padLeft(2, '0')}:${sleepEnd.minute.toString().padLeft(2, '0')}'
+              : '설정된 취침 보호 시간';
+          gameBlockReasons.add('취침 보호 시간($sleepWindow)이라 게임이 잠겨 있습니다.');
+          if (sleepEnd != null) {
+            releaseGuidance.add(
+              '${sleepEnd.hour.toString().padLeft(2, '0')}:${sleepEnd.minute.toString().padLeft(2, '0')} 이후',
+            );
+          }
+        }
+        final int usedSeconds = (gameBudgetStatus['usedSeconds'] as int?) ?? 0;
+        final int maxSeconds = (gameBudgetStatus['maxSeconds'] as int?) ?? 0;
+        final int weeklyUsedSeconds =
+            (gameBudgetStatus['weeklyUsedSeconds'] as int?) ?? 0;
+        final int weeklyMaxSeconds =
+            (gameBudgetStatus['weeklyMaxSeconds'] as int?) ?? 0;
+        if (gameBudgetStatus['enabled'] == true &&
+            maxSeconds > 0 &&
+            usedSeconds >= maxSeconds) {
+          gameBlockReasons.add(
+            '오늘 게임 시간 ${usedSeconds ~/ 60}분 / 허용 ${maxSeconds ~/ 60}분을 모두 사용했습니다.',
+          );
+          releaseGuidance.add('내일 00:00에 하루 한도가 초기화됩니다.');
+        }
+        if (weeklyMaxSeconds > 0 && weeklyUsedSeconds >= weeklyMaxSeconds) {
+          gameBlockReasons.add(
+            '최근 7일 게임 시간 ${weeklyUsedSeconds ~/ 60}분 / 허용 ${weeklyMaxSeconds ~/ 60}분을 모두 사용했습니다.',
+          );
+          releaseGuidance.add('최근 7일 누적 사용량이 한도 아래로 내려가면 다시 열립니다.');
+        }
+        if (gameBudgetStatus['rewardGateLocked'] == true) {
+          final RewardDelayGateStatus gate =
+              await RewardDelayGateService.instance.status();
+          final List<String> missing = gate.conditions
+              .where((RewardDelayConditionProgress item) =>
+                  item.condition.enabled && !item.met)
+              .map((RewardDelayConditionProgress item) =>
+                  '${item.condition.label}: ${item.usedSeconds ~/ 60}/${item.condition.requiredMinutes}분, ${item.remainingMinutes}분 남음')
+              .toList();
+          gameBlockReasons.add(
+            missing.isEmpty
+                ? '오늘 필수 학습 조건을 모두 충족하기 전까지 게임이 잠겨 있습니다.'
+                : '오늘 필수 학습 목표 미달: ${missing.join(' · ')}',
+          );
+          releaseGuidance.add('남은 학습 목표를 모두 채우면 오늘 게임이 열립니다.');
+        }
+        if (gameBlockReasons.isEmpty) {
+          gameBlockReasons.add('Focus Fense의 현재 게임 보호 조건이 적용 중입니다.');
+          releaseGuidance.add('게임 이용 조건을 확인한 뒤 다시 시도해 주세요.');
+        }
+        final String gameConditionTitle = slowdown.sleepLockActive
+            ? '야간 안전모드'
+            : gameBudgetStatus['rewardGateLocked'] == true
+            ? '오늘의 학습 해금 조건'
+            : weeklyMaxSeconds > 0 && weeklyUsedSeconds >= weeklyMaxSeconds
+            ? '최근 7일 게임 시간 한도'
+            : '하루 게임 시간 한도';
+        final String gameConditionSummary = gameBlockReasons.join('\n');
+        final String gameReleaseText = releaseGuidance.toSet().join(' · ');
+        final Set<String> blockedGameExes = <String>{
+          ...GameDailyBudgetService.instance.lockedTargets,
+          if (slowdown.sleepLockActive) ...configuredGames,
+          if (slowdown.sleepLockActive && configuredGames.isEmpty) ...<String>[
+            'robloxplayerbeta.exe',
+            'sc2.exe',
+            'sc2_x64.exe',
+          ],
+        };
+        final Iterable<ActiveAppBlockEntry> gameEntries = blockedGameExes.map(
           (exe) => ActiveAppBlockEntry(
-            app: BlockApp(exeName: exe, displayName: exe),
+            app: BlockApp(
+              exeName: exe,
+              displayName: WindowsGameAppAliases.displayLabelForExe(exe),
+            ),
             context: AppBlockContext(
-              source: AppBlockSource.maintenance,
-              scheduleLabels: [quotaLabel],
-              endsAt: DateTime(now.year, now.month, now.day + 1),
+              source: AppBlockSource.schedule,
+              scheduleLabels: <String>[gameConditionTitle],
+              conditionTitle: gameConditionTitle,
+              conditionSummary: gameConditionSummary,
+              releaseText: gameReleaseText,
+              endsAt: slowdown.sleepLockActive
+                  ? slowdown.sleepEnd
+                  : DateTime(now.year, now.month, now.day + 1),
             ),
           ),
         );
+        final quotaAppEntries = UsageQuotaEnforcerService.instance.lockedAppExes
+            .map(
+              (exe) => ActiveAppBlockEntry(
+                app: BlockApp(exeName: exe, displayName: exe),
+                context: AppBlockContext(
+                  source: AppBlockSource.schedule,
+                  scheduleLabels: <String>[
+                    UsageQuotaEnforcerService.instance.labelForLockedApp(exe),
+                  ],
+                  conditionTitle: '앱 사용 시간 한도',
+                  conditionSummary:
+                      '등록된 사용 한도 "${UsageQuotaEnforcerService.instance.labelForLockedApp(exe)}"에 도달해 앱 실행을 막았습니다.',
+                  releaseText:
+                      '사용 시간 설정에서 이 한도의 기간과 초기화 조건을 확인할 수 있습니다.',
+                ),
+              ),
+            );
         await WindowsAppBlockService.instance.setBlockEntries(
-          _expandGameAliasEntries([...entries, ...gameEntries]),
+          _expandGameAliasEntries([...entries, ...gameEntries, ...quotaAppEntries]),
         );
       }
     } catch (_) {
@@ -276,33 +382,31 @@ final class BlockSyncService {
     bool firstTimeHostsElevate = false;
     try {
       if (!force) {
-        final bool active = await WindowsSystemBlockService.instance.isActive();
-        if (!active) {
-          final DateTime now = DateTime.now();
-          if (_firstHostsElevateCooldownUntil != null &&
-              now.isBefore(_firstHostsElevateCooldownUntil!)) {
-            lastResult = lastResult ?? MacBlockResult.unsupported();
-            return lastResult!;
-          }
-          final RuleCounts c = await LocalDatabase.instance.ruleCounts();
-          final List<String> quota = await UsageQuotaEnforcerService.instance
-              .quotaLockedHostsExpanded();
-          if (c.domainsEnabled <= 0 && quota.isEmpty) {
-            lastResult = MacBlockResult.unsupported();
-            return lastResult!;
-          }
-          firstTimeHostsElevate = true;
+        try {
+          final WindowsBrowserLayersPrep prep =
+              await WindowsSystemBlockService.instance.prepareBrowserLayers();
+          lastResult = prep.supported
+              ? MacBlockResult.success(stdout: 'windows-background-no-uac')
+              : MacBlockResult.unsupported();
+        } catch (e, st) {
+          AppLogger.instance.error(
+            'windows background browser prep failed',
+            error: e,
+            stack: st,
+          );
+          lastResult = MacBlockResult.failure(e.toString());
         }
-      }
-      try {
-        lastResult = await WindowsSystemBlockService.instance.activate();
-      } catch (e, st) {
-        AppLogger.instance.error(
-          'windows hosts apply failed',
-          error: e,
-          stack: st,
-        );
-        lastResult = MacBlockResult.failure(e.toString());
+      } else {
+        try {
+          lastResult = await WindowsSystemBlockService.instance.activate();
+        } catch (e, st) {
+          AppLogger.instance.error(
+            'windows hosts apply failed',
+            error: e,
+            stack: st,
+          );
+          lastResult = MacBlockResult.failure(e.toString());
+        }
       }
       if (firstTimeHostsElevate &&
           lastResult!.status != MacBlockStatus.success) {

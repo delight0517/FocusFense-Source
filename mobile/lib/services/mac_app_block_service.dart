@@ -1,4 +1,4 @@
-import 'dart:io' show Platform;
+import 'dart:io' show Directory, File, FileStat, FileSystemEntity, Platform, Process, ProcessResult;
 
 import 'package:flutter/services.dart';
 
@@ -22,6 +22,61 @@ final class MacAppBlockService {
 
   static const MethodChannel _channel =
       MethodChannel('com.sixvpnblocker.app/app_block');
+
+  static const String _sanctuaryPlaceId = '87849381901583';
+
+  Future<bool?> _classifyLatestMacRobloxLog() async {
+    try {
+      final String home = Platform.environment['HOME'] ?? '';
+      if (home.isEmpty) return null;
+      final Directory logsDir = Directory('$home/Library/Logs/Roblox');
+      if (!await logsDir.exists()) return null;
+      File? newest;
+      DateTime? newestTime;
+      await for (final FileSystemEntity ent in logsDir.list(followLinks: false)) {
+        if (ent is! File) continue;
+        final String low = ent.path.toLowerCase();
+        if (!low.endsWith('.log') || !low.contains('_player_')) continue;
+        final FileStat st = await ent.stat();
+        if (newestTime == null || st.modified.isAfter(newestTime)) {
+          newestTime = st.modified;
+          newest = ent;
+        }
+      }
+      if (newest == null) return null;
+      final List<String> lines = await newest.readAsLines();
+      final int start = lines.length > 300 ? lines.length - 300 : 0;
+      for (int i = lines.length - 1; i >= start; i--) {
+        final String low = lines[i].toLowerCase();
+        if (low.contains('creating client process:')) continue;
+        if (low.contains('client:disconnect') ||
+            low.contains('places/mobile.rbxl')) {
+          return null;
+        }
+        final RegExpMatch? joinMatch = RegExp(
+          r'joining game\b.*?\bplace\s+(\d+)',
+        ).firstMatch(low);
+        if (joinMatch != null) return joinMatch.group(1) == _sanctuaryPlaceId;
+        final RegExpMatch? idMatch = RegExp(
+          r'placeid[:=]\s*(\d+)',
+        ).firstMatch(low);
+        if (idMatch != null) return idMatch.group(1) == _sanctuaryPlaceId;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<bool> isSanctuaryPid(int pid) async {
+    if (!Platform.isMacOS || pid <= 0) return false;
+    final bool? logActive = await _classifyLatestMacRobloxLog();
+    return logActive ?? true;
+  }
+
+  Future<bool> isSanctuaryRunning() async {
+    if (!Platform.isMacOS) return false;
+    final bool? logActive = await _classifyLatestMacRobloxLog();
+    return logActive ?? true;
+  }
 
   Future<void> setTargets(List<String> names) async {
     if (!Platform.isMacOS) return;

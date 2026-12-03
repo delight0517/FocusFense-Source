@@ -235,6 +235,9 @@ final class WindowsFirefoxExtensionInstallService {
   static List<String> get _firefoxRoots => <String>[
     Platform.environment['ProgramFiles'] ?? r'C:\Program Files',
     Platform.environment['ProgramFiles(x86)'] ?? r'C:\Program Files (x86)',
+    // Mozilla's standard per-user Windows installer lives here.
+    Platform.environment['LOCALAPPDATA'] ??
+        p.join(Platform.environment['USERPROFILE'] ?? '', 'AppData', 'Local'),
   ];
   static String _psQuote(String value) => value.replaceAll("'", "''");
 
@@ -521,11 +524,8 @@ try {
   }
 
   static Future<bool> isFirefoxInstalled() async {
-    final String pf =
-        Platform.environment['ProgramFiles'] ?? r'C:\Program Files';
-    final String pf86 =
-        Platform.environment['ProgramFiles(x86)'] ?? r'C:\Program Files (x86)';
-    for (final String base in <String>[pf, pf86]) {
+    if (!Platform.isWindows) return false;
+    for (final String base in _firefoxRoots) {
       if (await File(p.join(base, 'Mozilla Firefox', 'firefox.exe')).exists()) {
         return true;
       }
@@ -846,3 +846,4 @@ final class FirefoxManagedRepairReport {
   bool get nextRestartNeeded => policiesApplied && !activationVerified;
   bool get ok => filesPrepared && policiesApplied && activationVerified;
 }
+

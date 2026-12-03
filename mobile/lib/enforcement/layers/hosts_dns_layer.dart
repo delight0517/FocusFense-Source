@@ -32,10 +32,18 @@ class HostsDnsLayer implements EnforcementLayer {
   }) async {
     try {
       if (Platform.isWindows) {
-        final result = await WindowsSystemBlockService.instance.activate();
+        if (reason == 'manual_uac') {
+          final result = await WindowsSystemBlockService.instance.activate();
+          return LayerApplyResult(
+            success: result.status.index == 0, // MacBlockStatus.success
+            errorMessage: result.message,
+            domainsWritten: rules.blockedDomains.length,
+          );
+        }
+        final WindowsBrowserLayersPrep prep =
+            await WindowsSystemBlockService.instance.prepareBrowserLayers();
         return LayerApplyResult(
-          success: result.status.index == 0, // MacBlockStatus.success
-          errorMessage: result.message,
+          success: prep.supported,
           domainsWritten: rules.blockedDomains.length,
         );
       } else if (Platform.isMacOS) {

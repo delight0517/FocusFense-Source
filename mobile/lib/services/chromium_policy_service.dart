@@ -265,12 +265,15 @@ final class ChromiumPolicyService {
     DateTime? at,
   }) async {
     final List<String> base = await activeBlocklistPatterns(at: at);
-    return firefoxMatchPatterns(base);
+    return firefoxMatchPatterns(base, skipInvalid: true);
   }
 
   /// WebsiteFilter requires WebExtension match patterns, while Chromium accepts
   /// bare host filters. Passing bare hosts to Firefox silently loses site blocks.
-  static List<String> firefoxMatchPatterns(Iterable<String> filters) {
+  static List<String> firefoxMatchPatterns(
+    Iterable<String> filters, {
+    bool skipInvalid = false,
+  }) {
     final Set<String> result = <String>{};
     for (final String raw in filters) {
       String host = raw.trim();
@@ -282,7 +285,10 @@ final class ChromiumPolicyService {
         if (host.startsWith('[*.]')) host = host.substring(4);
         if (host.startsWith('*.')) host = host.substring(2);
         if (host.startsWith('.')) host = host.substring(1);
-        if (host.isEmpty || RegExp(r'[\s/*?#]').hasMatch(host)) {
+        if (host.isEmpty ||
+            RegExp(r'[\s/*?#]').hasMatch(host) ||
+            !_isValidFirefoxHost(host)) {
+          if (skipInvalid) continue;
           throw FormatException('Invalid Firefox host filter: $raw');
         }
         exact =
@@ -294,6 +300,16 @@ final class ChromiumPolicyService {
       if (result.length >= _kMaxBlocklistEntries) break;
     }
     return result.toList(growable: false);
+  }
+
+  static bool _isValidFirefoxHost(String host) {
+    if (host.isEmpty || host.length > 253) return false;
+    final List<String> labels = host.split('.');
+    return labels.every((String label) {
+      if (label.isEmpty || label.length > 63) return false;
+      if (label.startsWith('-') || label.endsWith('-')) return false;
+      return RegExp(r'^[a-z0-9-]+$', caseSensitive: false).hasMatch(label);
+    });
   }
 
   /// Video IDs parsed from user keywords Ã¢â‚¬â€ must lead URLBlocklist (not AÃ¢â‚¬â€œZ sort).

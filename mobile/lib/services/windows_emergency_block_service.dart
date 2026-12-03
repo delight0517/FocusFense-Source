@@ -207,15 +207,21 @@ final class WindowsEmergencyBlockService {
     }
   }
 
+  Future<String?> _internalBatPath() async {
+    return p.join(
+      programDataDir(),
+      'sixvpn_hosts_apply.bat',
+    );
+  }
+
   Future<String?> _desktopBatPath() async {
     final String desktop =
         Platform.environment['USERPROFILE'] ?? r'C:\Users\Public';
-    final String path = p.join(
+    return p.join(
       desktop,
       'Desktop',
       '6 VPN Blocker - hosts 적용 (관리자).bat',
     );
-    return path;
   }
 
   /// PAC from active rules — blocks domains + YouTube channel/video URLs in **any**
@@ -524,7 +530,16 @@ sh.ShellExecute "cmd.exe", "/c ""$cmdPath""", "", "runas", 1
 ''';
     await File(vbsPath).writeAsString(vbs, flush: true);
 
-    final String? batPath = await _desktopBatPath();
+    final String? legacyDesktopBat = await _desktopBatPath();
+    if (legacyDesktopBat != null) {
+      try {
+        final File legacyFile = File(legacyDesktopBat);
+        if (await legacyFile.exists()) {
+          await legacyFile.delete();
+        }
+      } catch (_) {}
+    }
+    final String? batPath = await _internalBatPath();
     if (batPath == null) return null;
     final String bat =
         '''

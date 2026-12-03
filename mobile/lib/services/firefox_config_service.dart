@@ -300,6 +300,13 @@ user_pref("browser.privatebrowsing.autostart", false);''';
     }
     if (Platform.isWindows) {
       return <String>[
+        p.join(
+          Platform.environment['LOCALAPPDATA'] ??
+              p.join(Platform.environment['USERPROFILE'] ?? '', 'AppData', 'Local'),
+          'Mozilla Firefox',
+          'distribution',
+          'policies.json',
+        ),
         r'C:\Program Files\Mozilla Firefox\distribution\policies.json',
         r'C:\Program Files (x86)\Mozilla Firefox\distribution\policies.json',
       ];
@@ -357,3 +364,4 @@ class FirefoxProfileStatus {
 
   String displayName() => p.basename(path);
 }
+

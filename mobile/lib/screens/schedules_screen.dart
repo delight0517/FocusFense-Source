@@ -16,6 +16,7 @@ import '../services/schedule_change_bus.dart';
 import '../utils/schedule_urge_edit_guard.dart';
 import '../widgets/apply_activation_dialog.dart';
 import '../widgets/chat_schedule_panel.dart';
+import '../widgets/game_daily_budget_card.dart';
 import '../widgets/import_export_dialog.dart';
 import '../widgets/protection_info_card.dart';
 import 'diagnostics_screen.dart';
@@ -408,6 +409,10 @@ class _SchedulesScreenState extends State<SchedulesScreen> {
           ],
           const SizedBox(height: 12),
           ChatScheduleEntryCard(onApplied: _reload),
+          if (Platform.isWindows) ...<Widget>[
+            const SizedBox(height: 12),
+            GameDailyBudgetCard(locale: Localizations.localeOf(context)),
+          ],
           const SizedBox(height: 12),
           _buildScheduleHintsBanner(),
           if (_activeSchedulesNowCount > 1 || _scheduleOnButNoDomains)

@@ -88,8 +88,13 @@ final class HostsHealthProbeService {
     );
   }
 
-  /// Regenerates managed hosts from DB when corruption is detected. May show UAC once.
-  Future<bool> repairIfNeeded({required String reason}) async {
+  /// Regenerates managed hosts from DB when corruption is detected.
+  /// By default (`allowElevatedUac = false`), suppresses automatic UAC popups
+  /// and refreshes non-elevated browser blocking layers only.
+  Future<bool> repairIfNeeded({
+    required String reason,
+    bool allowElevatedUac = false,
+  }) async {
     if (!Platform.isWindows) return false;
     final HostsHealthStatus status = await probe();
     if (status.ok) return false;
@@ -105,6 +110,14 @@ final class HostsHealthProbeService {
       level: 'warn',
       debounceKey: 'hosts_health_repair',
     );
+
+    if (!allowElevatedUac) {
+      AppLogger.instance.info(
+        'hosts_health: auto-UAC suppressed ($reason / issue=${status.issue}); running no-UAC browser layers only',
+      );
+      await WindowsSystemBlockService.instance.prepareBrowserLayers();
+      return false;
+    }
 
     final MacBlockResult r = await BlockSyncService.instance.applyNow();
     final bool ok = r.status == MacBlockStatus.success;

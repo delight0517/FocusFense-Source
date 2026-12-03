@@ -14,6 +14,7 @@ import 'backup_service.dart';
 import 'chat_schedule_apply_service.dart';
 import 'chat_schedule_audit_log_service.dart';
 import '../models/quick_block_user_bundle.dart';
+import '../models/scheduled_rule_removal.dart';
 import '../models/quick_block_rule_entries.dart';
 import 'quick_block_prefs_store.dart';
 import 'quick_block_session_service.dart';
@@ -24,6 +25,7 @@ import 'extension_guard_prefs.dart';
 import 'extension_rules_snapshot_service.dart';
 import 'local_control_api.dart';
 import 'local_database.dart';
+import 'delayed_rule_removal_service.dart';
 import 'universal_browser_block_service.dart';
 import 'windows_protection_mode_prefs.dart';
 import 'windows_extension_guard_service.dart';
@@ -152,6 +154,8 @@ class AppControlActions {
       'protection.disable':
           'Stop protection using normal cleanup; keep control API reachable',
       'rule.add': 'Add a global domain or keyword rule',
+      'rule.replace.schedule':
+          'Queue an exact keyword replacement after 3 hours; preserve its FF schedule and wait until locks clear',
       'rule.remove':
           'Remove an exact domain or keyword rule; debug override can bypass locks',
       'rule.setEnabled':
@@ -545,6 +549,33 @@ class AppControlActions {
         } else if (!await db.hasActiveKeywordPattern(value)) {
           await db.insertKeyword(id: const Uuid().v4(), pattern: value);
         }
+      } else if (action == 'rule.replace.schedule') {
+        final String oldPattern = arguments['oldPattern'] as String;
+        final String newPattern = arguments['newPattern'] as String;
+        final List<Map<String, Object?>> keywordRows =
+            await LocalDatabase.instance.keywords();
+        final List<Map<String, Object?>> oldMatches = keywordRows
+            .where((Map<String, Object?> row) => row['pattern'] == oldPattern)
+            .toList(growable: false);
+        if (oldMatches.length != 1 || oldMatches.single['id'] is! String) {
+          throw const FormatException('The exact active keyword rule was not found');
+        }
+        final ScheduledRuleRemoval pending =
+            await DelayedRuleRemovalService.instance.scheduleKeywordReplacement(
+          ruleId: oldMatches.single['id']! as String,
+          oldPattern: oldPattern,
+          newPattern: newPattern,
+        );
+        return {
+          'ok': true,
+          'action': action,
+          'type': 'keyword',
+          'oldPattern': oldPattern,
+          'newPattern': newPattern,
+          'dueAt': pending.dueAt.toIso8601String(),
+          'delayMinutes': DelayedRuleRemovalService.defaultDelay.inMinutes,
+          'runtimeVerificationRequired': true,
+        };
       } else if (action == 'rule.remove' || action == 'rule.setEnabled') {
         final type = arguments['type'] as String;
         final rawValue = (arguments['value'] as String).trim();
@@ -726,3 +757,5 @@ class AppControlActions {
     },
   );
 }
+
+

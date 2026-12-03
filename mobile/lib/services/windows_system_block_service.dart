@@ -302,9 +302,23 @@ final class WindowsSystemBlockService {
     String managedPayload, {
     HkcuPolicyResult? hkcu,
     EmergencyBlockResult? emergency,
-  }) {
+  }) async {
     if (!isSupported) {
-      return Future<MacBlockResult>.value(MacBlockResult.unsupported());
+      return MacBlockResult.unsupported();
+    }
+    final String? existing = await tryReadSystemHostsNormalized();
+    if (existing != null) {
+      final String normalizedExisting = existing.replaceAll('\r\n', '\n').trim();
+      final String normalizedMerged = mergeHostsWithManagedRegion(
+        existing,
+        managedPayload,
+      ).replaceAll('\r\n', '\n').trim();
+      if (normalizedMerged == normalizedExisting) {
+        AppLogger.instance.info(
+          'windows hosts: already up to date; skipping UAC elevation',
+        );
+        return MacBlockResult.success(stdout: 'hosts-already-synced');
+      }
     }
     return _elevatedWrite(managedPayload, hkcu: hkcu, emergency: emergency);
   }

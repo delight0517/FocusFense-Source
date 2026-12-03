@@ -28,7 +28,11 @@ import 'simulation_lab_screen.dart';
 import 'stats_screen.dart';
 import '../widgets/blocking_ecosystem_status_screen.dart';
 import '../widgets/blocking_ecosystem_status_strip.dart';
+import '../widgets/rolling_reward_mode_card.dart';
+import '../widgets/reward_delay_gate_card.dart';
 import '../widgets/browser_install_safety_banners.dart';
+import '../widgets/browser_loss_aieb_cards.dart';
+import '../widgets/expedition_status_home_card.dart';
 
 class FocusHomeScreen extends StatefulWidget {
   const FocusHomeScreen({super.key});
@@ -405,6 +409,12 @@ class _FocusHomeScreenState extends State<FocusHomeScreen> with SingleTickerProv
               ),
         ),
         const SizedBox(height: 16),
+        const ExpeditionStatusHomeCard(),
+        const SizedBox(height: 12),
+        const RewardDelayGateCard(),
+        const SizedBox(height: 12),
+        const RollingRewardModeCard(),
+        const SizedBox(height: 12),
         const BlockingEcosystemHomeCard(),
         const SizedBox(height: 12),
         const BrowserSafetyActionRow(),
@@ -428,6 +438,10 @@ class _FocusHomeScreenState extends State<FocusHomeScreen> with SingleTickerProv
           subtitle: '설치된 브라우저 · 플러그인 준비 여부 · kill guard 상태',
           onTap: () => openBlockingEcosystemStatusScreen(context),
         ),
+        const SizedBox(height: 14),
+        const BrowserLossManagerCard(),
+        const SizedBox(height: 12),
+        const AiebCompanionCard(),
         const SizedBox(height: 20),
         Text(
           '빠른 차단',
@@ -579,10 +593,20 @@ class _FocusHomeScreenState extends State<FocusHomeScreen> with SingleTickerProv
           const _CoreScopeBanner(),
           if (Platform.isMacOS) ...<Widget>[
             const SizedBox(height: 12),
+            const ExpeditionStatusHomeCard(),
+        const SizedBox(height: 12),
+        const RewardDelayGateCard(),
+        const SizedBox(height: 12),
+        const RollingRewardModeCard(),
+            const SizedBox(height: 12),
             const BlockingEcosystemHomeCard(),
             const SizedBox(height: 12),
             _buildMacHeroCard(context),
           ],
+          const SizedBox(height: 12),
+          const BrowserLossManagerCard(),
+          const SizedBox(height: 12),
+          const AiebCompanionCard(),
           const SizedBox(height: 16),
           _OnboardingSlides(
             controller: _guideController,

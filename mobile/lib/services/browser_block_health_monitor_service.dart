@@ -72,7 +72,7 @@ final class BrowserBlockHealthMonitorService {
   // reported severe-lag scenario where CPU stayed pegged at ~100% of
   // one core. Manual probe is always available via the diagnostics UI.
   static const Duration _kBootDelay = Duration(seconds: 150);
-  static const Duration _kMinProbeGap = Duration(seconds: 45);
+  static const Duration _kMinProbeGap = Duration(minutes: 5);
 
   bool _running = false;
   DateTime? _lastProbeAt;
@@ -157,10 +157,13 @@ final class BrowserBlockHealthMonitorService {
     final BrowserBlockHealthReport? cached = _latest;
     if (!urgent &&
         last != null &&
-        cached != null &&
         DateTime.now().difference(last) < _kMinProbeGap) {
-      return cached;
+      return cached ??
+          BrowserBlockHealthReport.empty(reason: 'recent probe throttled');
     }
+    // Stamp attempts as well as successes so a failing probe cannot create a
+    // rapid retry storm. Manual/one-tap requests still bypass this budget.
+    _lastProbeAt = DateTime.now();
     final Future<BrowserBlockHealthReport> run = _probeOnce(reason);
     _probeInFlight = run;
     try {

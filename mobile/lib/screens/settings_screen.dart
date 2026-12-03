@@ -48,8 +48,8 @@ import 'browser_extensions_screen.dart';
 import 'background_components_screen.dart';
 import '../widgets/protection_gaps_banner.dart';
 import '../widgets/brainwire_sync_settings_card.dart';
-import '../widgets/game_daily_budget_card.dart';
 import '../widgets/firefox_performance_card.dart';
+import '../widgets/class_schedule_settings_card.dart';
 import '../widgets/settings_disclosure.dart';
 import 'youtube_feed_block_screen.dart';
 import 'trash_screen.dart';
@@ -918,7 +918,12 @@ class _SettingsScreenState extends State<SettingsScreen>
                     if (_prefsLoaded && Platform.isMacOS)
                       _buildMacBlockCard(context),
                     if (_prefsLoaded) _buildAdultProtectionCard(context),
-                    if (Platform.isWindows) GameDailyBudgetCard(locale: locale),
+                    SettingsDisclosure(
+                      title: '수업 알리미',
+                      subtitle: '연결된 수업 시간표 확인·수정',
+                      icon: Icons.event_available_outlined,
+                      builder: (context) => const ClassScheduleSettingsCard(),
+                    ),
                     if (Platform.isWindows) FirefoxPerformanceCard(locale: locale),
                     const SizedBox(height: 12),
                     ListTile(

@@ -255,6 +255,8 @@ void main() {
       await f.tick('dsv.exe');
       await f.tick('dsv.exe', 600);
       expect((await f.service.status())['usedSeconds'], 60);
+      await f.service.requestWeakeningUnlock();
+      f.now = f.now.add(const Duration(minutes: 30));
       await f.service.configure(
         enabled: false,
         maxMinutes: 30,
@@ -302,6 +304,73 @@ void main() {
         targets: <String>['dsv.exe', 'stray.exe', 'sc2_x64.exe'],
       );
       expect((await f.service.status())['maxMinutes'], 25);
+    },
+  );
+  test(
+    'weakening or disabling game budget always requires 30-min delay even when unlocked',
+    () async {
+      final Fixture f = Fixture();
+      await f.enable();
+      f.settingsLocked = false;
+
+      // Immediate OFF or raising limit is blocked by mandatory 30-min delay.
+      await expectLater(
+        f.service.configure(
+          enabled: false,
+          maxMinutes: 30,
+          warningMinutes: 10,
+          targets: <String>['dsv.exe', 'stray.exe', 'sc2_x64.exe'],
+        ),
+        throwsStateError,
+      );
+      await expectLater(
+        f.service.configure(
+          enabled: true,
+          maxMinutes: 45,
+          warningMinutes: 10,
+          targets: <String>['dsv.exe', 'stray.exe', 'sc2_x64.exe'],
+        ),
+        throwsStateError,
+      );
+
+      // Tightening still applies immediately.
+      await f.service.configure(
+        enabled: true,
+        maxMinutes: 20,
+        warningMinutes: 5,
+        targets: <String>['dsv.exe', 'stray.exe', 'sc2_x64.exe'],
+      );
+      expect((await f.service.status())['maxMinutes'], 20);
+
+      // Start 30-minute delay: at +15m still blocked, at +30m edit window opens.
+      final Map<String, Object?> pending =
+          await f.service.requestWeakeningUnlock();
+      expect(pending['weakeningPhase'], 'countdown');
+      expect(pending['canWeakenNow'], isFalse);
+
+      f.now = f.now.add(const Duration(minutes: 15));
+      await expectLater(
+        f.service.configure(
+          enabled: false,
+          maxMinutes: 20,
+          warningMinutes: 5,
+          targets: <String>['dsv.exe', 'stray.exe', 'sc2_x64.exe'],
+        ),
+        throwsStateError,
+      );
+
+      f.now = f.now.add(const Duration(minutes: 15));
+      final Map<String, Object?> openStatus = await f.service.status();
+      expect(openStatus['weakeningPhase'], 'editWindow');
+      expect(openStatus['canWeakenNow'], isTrue);
+
+      await f.service.configure(
+        enabled: false,
+        maxMinutes: 20,
+        warningMinutes: 5,
+        targets: <String>['dsv.exe', 'stray.exe', 'sc2_x64.exe'],
+      );
+      expect((await f.service.status())['enabled'], isFalse);
     },
   );
   test(

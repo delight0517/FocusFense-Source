@@ -2,10 +2,13 @@ import 'dart:async';
 import 'dart:io';
 
 import 'app_logger.dart';
+import '../pomodoro_app/services/class_lock_preparation_service.dart';
+import '../models/block_app.dart';
 import 'block_sync_service.dart';
 import 'global_usage_cap_service.dart';
 import 'game_daily_budget_service.dart';
 import 'local_database.dart';
+import 'locale_controller.dart';
 import 'mac_system_block_service.dart';
 import 'usage_bucket_config_service.dart';
 
@@ -33,9 +36,16 @@ final class UsageQuotaEnforcerService {
   Timer? _timer;
   Set<String> _lockedHosts = <String>{};
   Set<String> _fgLockedHosts = <String>{};
+  Set<String> _lockedAppExes = <String>{};
+  final Map<String, String> _lockedAppLabels = <String, String>{};
   bool _globalCapActive = false;
 
   Set<String> get lockedHosts => Set<String>.unmodifiable(_lockedHosts);
+
+  Set<String> get lockedAppExes => Set<String>.unmodifiable(_lockedAppExes);
+
+  String labelForLockedApp(String exe) =>
+      _lockedAppLabels[exe.trim().toLowerCase()] ?? exe;
 
   /// Hosts currently over their [UsageQuotaMode.hourlyForegroundWindow]
   /// budget. Unlike [lockedHosts] this is **not** DNS-blocked — background
@@ -88,11 +98,138 @@ final class UsageQuotaEnforcerService {
     return hour >= startHour || hour < endHour;
   }
 
+  static bool _isAiUsageLimit(Map<String, Object?> row) {
+    final String id = '${row['id'] ?? ''}'.trim().toLowerCase();
+    final String subject = '${row['subject'] ?? ''}'.trim().toLowerCase();
+    final String label = '${row['display_label'] ?? ''}'.trim().toLowerCase();
+    return id.startsWith('ai_') ||
+        id.startsWith('ai-') ||
+        id.contains('aieducationalbook') ||
+        subject.contains('chatgpt') ||
+        label.startsWith('ai ');
+  }
+
   static String? hostFromSubject(String subject) {
     if (subject.startsWith('web|')) {
-      return subject.substring(4).trim().toLowerCase();
+      final String host = subject.substring(4).trim().toLowerCase();
+      if (host.isEmpty || host.endsWith('.exe')) return null;
+      return host;
     }
     return null;
+  }
+
+  /// Extracts a canonical Windows executable name when [subject] targets an
+  /// app (`app|win|<exe>|...`, `app|win|<exe>`, or `web|<name>.exe` created
+  /// by schedule chat).
+  static String? exeFromSubject(String subject) {
+    final String s = subject.trim().toLowerCase();
+    if (s.startsWith('app|win|')) {
+      final String rest = s.substring('app|win|'.length);
+      final String rawExe = rest.split('|').first.trim();
+      final String norm = BlockApp.normalizeExeName(rawExe);
+      return norm.isEmpty ? null : norm;
+    }
+    if (s.startsWith('app|')) {
+      final String rawExe = s.substring('app|'.length).split('|').first.trim();
+      if (rawExe.endsWith('.exe')) {
+        final String norm = BlockApp.normalizeExeName(rawExe);
+        return norm.isEmpty ? null : norm;
+      }
+      return null;
+    }
+    if (s.startsWith('web|')) {
+      final String tail = s.substring(4).trim();
+      if (tail.endsWith('.exe')) {
+        final String norm = BlockApp.normalizeExeName(tail);
+        return norm.isEmpty ? null : norm;
+      }
+    }
+    return null;
+  }
+
+  Future<List<Map<String, Object?>>> activeLimitsForExe(String exeName) async {
+    final String normExe = BlockApp.normalizeExeName(exeName);
+    if (normExe.isEmpty) return const <Map<String, Object?>>[];
+    final List<Map<String, Object?>> limits = await LocalDatabase.instance
+        .usageLimits();
+    final List<Map<String, Object?>> matched = <Map<String, Object?>>[];
+    for (final Map<String, Object?> row in limits) {
+      if ((row['enabled'] as int? ?? 1) != 1) continue;
+      final String subject = '${row['subject'] ?? ''}';
+      final String? rowExe = exeFromSubject(subject);
+      if (rowExe == normExe) {
+        matched.add(row);
+      }
+    }
+    return matched;
+  }
+
+  Future<({int remainingSeconds, String label, bool locked})?>
+      activeWindowsAppBudgetForExe(String exeName) async {
+    final String normExe = BlockApp.normalizeExeName(exeName);
+    if (normExe.isEmpty) return null;
+    final List<Map<String, Object?>> matched = await activeLimitsForExe(
+      normExe,
+    );
+    if (matched.isEmpty) return null;
+
+    final DateTime now = DateTime.now();
+    int? tightestRemaining;
+    String tightestLabel = '';
+    bool anyLocked = false;
+
+    for (final Map<String, Object?> row in matched) {
+      final UsageQuotaMode mode = modeFromDb(row['quota_mode']);
+      if (mode == UsageQuotaMode.hourlyForegroundWindow) {
+        final int startHour = (row['window_start_hour'] as int?) ?? -1;
+        final int endHour = (row['window_end_hour'] as int?) ?? -1;
+        if (!hourInNightlyWindow(now.hour, startHour, endHour)) {
+          continue;
+        }
+      }
+      final QuotaStatus? status = await statusForLimit(row);
+      if (status == null) continue;
+      final int rem = status.remainingSeconds;
+      if (status.locked) anyLocked = true;
+      if (tightestRemaining == null || rem < tightestRemaining) {
+        tightestRemaining = rem;
+        tightestLabel = '${row['display_label'] ?? normExe}';
+      }
+    }
+
+    if (tightestRemaining == null) return null;
+    final bool korean = LocaleController.instance.locale.languageCode == 'ko';
+    final String displayPrefix = _formatOverlayPrefix(
+      exe: normExe,
+      rawLabel: tightestLabel,
+      korean: korean,
+    );
+    return (
+      remainingSeconds: tightestRemaining,
+      label: displayPrefix,
+      locked: anyLocked,
+    );
+  }
+
+  static String _formatOverlayPrefix({
+    required String exe,
+    required String rawLabel,
+    required bool korean,
+  }) {
+    if (exe == 'millie-desktop.exe') {
+      return korean ? '밀리의 서재  ' : 'Millie left  ';
+    }
+    String clean = rawLabel
+        .replaceAll(RegExp(r'\s*제한$'), '')
+        .replaceAll(RegExp(r'\s*\(.*?\)$'), '')
+        .trim();
+    if (clean.isEmpty || clean.toLowerCase() == exe) {
+      clean = exe.replaceAll('.exe', '');
+    }
+    if (clean.length > 14) {
+      clean = '${clean.substring(0, 13)}…';
+    }
+    return korean ? '$clean 남은 시간  ' : '$clean left  ';
   }
 
   /// Call after usage seconds are recorded (ingest / foreground poll).
@@ -112,8 +249,12 @@ final class UsageQuotaEnforcerService {
   Future<void> evaluateAndApply() async {
     if (!Platform.isMacOS && !Platform.isWindows) return;
     final DateTime now = DateTime.now();
+    final bool classInProgress =
+        await ClassLockPreparationService.isSuspendedNow();
     final Set<String> nextLocked = <String>{};
     final Set<String> nextFgLocked = <String>{};
+    final Set<String> nextLockedApps = <String>{};
+    final Map<String, String> nextAppLabels = <String, String>{};
     await GameDailyBudgetService.instance.refresh();
     final List<Map<String, Object?>> limits = await LocalDatabase.instance
         .usageLimits();
@@ -131,16 +272,29 @@ final class UsageQuotaEnforcerService {
     for (final Map<String, Object?> row in limits) {
       if ((row['enabled'] as int? ?? 1) != 1) continue;
       final String subject = row['subject']! as String;
+      if (classInProgress && _isAiUsageLimit(row)) continue;
       final String? host = hostFromSubject(subject);
-      if (host == null || host.isEmpty) continue;
+      final String? appExe = exeFromSubject(subject);
+      if ((host == null || host.isEmpty) && (appExe == null || appExe.isEmpty)) {
+        continue;
+      }
 
       if (globalExceeded) {
-        // A blown global daily pool is always a full DNS lock, even for
+        // A blown global daily pool is always a full lock, even for
         // hourly-foreground-window rows — that policy is stricter by design.
-        nextLocked.add(host);
-        AppLogger.instance.info(
-          'usage_quota: LOCK $host (${row['display_label']}) (global cap)',
-        );
+        if (host != null && host.isNotEmpty) {
+          nextLocked.add(host);
+          AppLogger.instance.info(
+            'usage_quota: LOCK $host (${row['display_label']}) (global cap)',
+          );
+        }
+        if (appExe != null && appExe.isNotEmpty) {
+          nextLockedApps.add(appExe);
+          nextAppLabels[appExe] = '${row['display_label'] ?? appExe}';
+          AppLogger.instance.info(
+            'usage_quota: APP-LOCK $appExe (${row['display_label']}) (global cap)',
+          );
+        }
         continue;
       }
 
@@ -148,31 +302,55 @@ final class UsageQuotaEnforcerService {
       if (mode == UsageQuotaMode.hourlyForegroundWindow) {
         final bool fgOver = await _isOverQuotaHourlyFgWindow(row, subject, now);
         if (fgOver) {
-          nextFgLocked.add(host);
-          AppLogger.instance.info(
-            'usage_quota: FG-LOCK $host (${row['display_label']}) '
-            'mode=hourly_fg_window (background stays unlimited)',
-          );
+          if (host != null && host.isNotEmpty) {
+            nextFgLocked.add(host);
+            AppLogger.instance.info(
+              'usage_quota: FG-LOCK $host (${row['display_label']}) '
+              'mode=hourly_fg_window (background stays unlimited)',
+            );
+          }
+          if (appExe != null && appExe.isNotEmpty) {
+            nextLockedApps.add(appExe);
+            nextAppLabels[appExe] = '${row['display_label'] ?? appExe}';
+          }
         }
         continue;
       }
 
       final bool locked = await _isOverQuota(row, subject, now);
       if (locked) {
-        nextLocked.add(host);
-        AppLogger.instance.info(
-          'usage_quota: LOCK $host (${row['display_label']}) '
-          'mode=${row['quota_mode']}',
-        );
+        if (host != null && host.isNotEmpty) {
+          nextLocked.add(host);
+          AppLogger.instance.info(
+            'usage_quota: LOCK $host (${row['display_label']}) '
+            'mode=${row['quota_mode']}',
+          );
+        }
+        if (appExe != null && appExe.isNotEmpty) {
+          nextLockedApps.add(appExe);
+          nextAppLabels[appExe] = '${row['display_label'] ?? appExe}';
+          AppLogger.instance.info(
+            'usage_quota: APP-LOCK $appExe (${row['display_label']}) '
+            'mode=${row['quota_mode']}',
+          );
+        }
       }
     }
 
-    final bool changed =
+    final bool hostsChanged =
         !_setEquals(_lockedHosts, nextLocked) || wasGlobal != globalExceeded;
+    final bool appsChanged = !_setEquals(_lockedAppExes, nextLockedApps);
     _lockedHosts = nextLocked;
     _fgLockedHosts = nextFgLocked;
-    if (changed) {
+    _lockedAppExes = nextLockedApps;
+    _lockedAppLabels
+      ..clear()
+      ..addAll(nextAppLabels);
+    if (hostsChanged) {
       BlockSyncService.instance.requestApply();
+    }
+    if (appsChanged) {
+      BlockSyncService.instance.syncAppTargetsNow();
     }
   }
 

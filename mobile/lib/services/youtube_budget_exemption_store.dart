@@ -82,6 +82,11 @@ class YoutubeBudgetExemptionStore {
             value.contains('..')) {
           throw const FormatException('사이트 도메인을 확인해 주세요.');
         }
+      case 'titleKeyword':
+        value = value.toLowerCase();
+        if (value.length < 2 || value.length > 120) {
+          throw const FormatException('제목 키워드는 2~120자여야 합니다.');
+        }
       default:
         throw const FormatException('지원하지 않는 예외 유형입니다.');
     }
@@ -101,10 +106,19 @@ class YoutubeBudgetExemptionStore {
   Future<List<Map<String, Object?>>> listEntries() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(preferenceKey);
-    if (raw == null) return [];
-    return (jsonDecode(raw) as List)
-        .map((e) => _validate(Map<String, Object?>.from(e as Map)))
-        .toList();
+    if (raw == null || raw.trim().isEmpty) return [];
+    final Object? decoded = jsonDecode(raw);
+    if (decoded is! List) return [];
+    final List<Map<String, Object?>> valid = <Map<String, Object?>>[];
+    for (final Object? e in decoded) {
+      if (e is! Map) continue;
+      try {
+        valid.add(_validate(Map<String, Object?>.from(e)));
+      } catch (_) {
+        // Skip unrecognized/corrupt entry rather than crashing /rules with HTTP 500.
+      }
+    }
+    return valid;
   }
 
   Future<List<Map<String, Object?>>> resolveTargets(
@@ -299,6 +313,7 @@ class YoutubeBudgetExemptionStore {
     final handle = '${metadata['channelHandle'] ?? ''}'
         .replaceFirst(RegExp(r'^@'), '')
         .toLowerCase();
+    final title = '${metadata['title'] ?? ''}'.trim().toLowerCase();
     return (await listEntries()).any(
       (row) =>
           row['kind'] == 'channelHandle' &&
@@ -309,6 +324,9 @@ class YoutubeBudgetExemptionStore {
               metadata['ownerVerified'] == true &&
               row['value'] == metadata['channelId'] ||
           row['kind'] == 'videoId' && row['value'] == video ||
+          row['kind'] == 'titleKeyword' &&
+              title.isNotEmpty &&
+              title.contains('${row['value']}'.toLowerCase()) ||
           row['kind'] == 'domain' &&
               (uri.host == row['value'] ||
                   uri.host.endsWith('.${row['value']}')),

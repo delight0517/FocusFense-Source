@@ -9,6 +9,8 @@ import '../models/scheduled_rule_removal.dart';
 import 'local_database.dart';
 import 'lock_policy_service.dart';
 import 'quick_block_controller.dart';
+import 'extension_rules_snapshot_service.dart';
+import 'universal_browser_block_service.dart';
 
 /// Runs delayed rule removals while the app is open and resumes overdue ones
 /// after launch. The due timestamp is persisted in SharedPreferences, so a
@@ -66,6 +68,67 @@ final class DelayedRuleRemovalService extends ChangeNotifier {
     return entry;
   }
 
+  /// Queues an in-place keyword replacement. It stays unchanged until due,
+  /// then the service rechecks global/schedule locks and exact source identity.
+  Future<ScheduledRuleRemoval> scheduleKeywordReplacement({
+    required String ruleId,
+    required String oldPattern,
+    required String newPattern,
+    Duration delay = defaultDelay,
+  }) async {
+    final String nextPattern = newPattern.trim();
+    if (nextPattern.isEmpty ||
+        nextPattern.length > 2048 ||
+        nextPattern.contains(RegExp(r'[\x00-\x1f]')) ||
+        oldPattern.trim().toLowerCase() == nextPattern.toLowerCase()) {
+      throw const FormatException('Invalid keyword replacement');
+    }
+    await _ensureLoaded();
+    final List<Map<String, Object?>> rows =
+        await LocalDatabase.instance.keywords();
+    final List<Map<String, Object?>> matches = rows
+        .where(
+          (Map<String, Object?> row) =>
+              row['id'] == ruleId && row['pattern'] == oldPattern,
+        )
+        .toList(growable: false);
+    if (matches.length != 1) {
+      throw const FormatException('The exact active keyword rule was not found');
+    }
+    final Map<String, Object?> source = matches.single;
+    final String? scheduleId = source['schedule_id'] as String?;
+    if (scheduleId == null || scheduleId.trim().isEmpty) {
+      throw const FormatException(
+        'Only a keyword rule attached to an FF schedule can be replaced',
+      );
+    }
+    if (await LocalDatabase.instance.hasActiveKeywordPattern(nextPattern)) {
+      throw const FormatException('The replacement keyword already exists');
+    }
+    final ScheduledRuleRemoval? existing =
+        pendingFor(ScheduledRuleKind.keyword, ruleId);
+    if (existing != null && existing.replacementPattern != nextPattern) {
+      throw const FormatException(
+        'This rule already has a pending change; cancel it before replacing the request',
+      );
+    }
+    final ScheduledRuleRemoval entry = ScheduledRuleRemoval(
+      ruleKind: ScheduledRuleKind.keyword,
+      ruleId: ruleId,
+      label: oldPattern,
+      dueAt: DateTime.now().add(delay),
+      replacementPattern: nextPattern,
+      scheduleId: scheduleId,
+      presetId: source['preset_id'] as String?,
+    );
+    _pending.removeWhere((ScheduledRuleRemoval old) => old.key == entry.key);
+    _pending.add(entry);
+    await _persist();
+    notifyListeners();
+    _armTimer();
+    return entry;
+  }
+
   Future<bool> cancelRemoval({
     required ScheduledRuleKind ruleKind,
     required String ruleId,
@@ -106,6 +169,36 @@ final class DelayedRuleRemovalService extends ChangeNotifier {
         try {
           if (_deleteRuleForTesting != null) {
             await _deleteRuleForTesting(item);
+          } else if (item.isReplacement) {
+            if (item.ruleKind != ScheduledRuleKind.keyword ||
+                item.replacementPattern == null ||
+                item.scheduleId == null) {
+              throw const FormatException('Invalid pending keyword replacement');
+            }
+            final LocalDatabase db = LocalDatabase.instance;
+            final RulesMeta meta = await db.rulesMeta();
+            if (await LockPolicyService.instance.isEffectivelyLocked(meta)) break;
+            if (await db.isScheduleEffectivelyLocked(item.scheduleId!)) break;
+            if (await db.hasActiveKeywordPattern(item.replacementPattern!)) {
+              throw const FormatException('Replacement keyword now exists');
+            }
+            final bool replaced = await db.replaceKeywordPattern(
+              id: item.ruleId,
+              oldPattern: item.label,
+              newPattern: item.replacementPattern!,
+              scheduleId: item.scheduleId!,
+              presetId: item.presetId,
+            );
+            if (!replaced) {
+              throw const FormatException('Source rule changed before reservation was due');
+            }
+            await ExtensionRulesSnapshotService.instance.writeToChromePayload(
+              force: true,
+            );
+            await ExtensionRulesSnapshotService.instance.writeToFirefoxPayload();
+            UniversalBrowserBlockService.instance.scheduleSync(
+              reason: 'scheduled_keyword_replacement',
+            );
           } else {
             final RulesMeta meta = await LocalDatabase.instance.rulesMeta();
             if (LockPolicyService.instance.isLockedByPolicy(meta)) break;
@@ -192,3 +285,5 @@ final class DelayedRuleRemovalService extends ChangeNotifier {
     super.dispose();
   }
 }
+
+

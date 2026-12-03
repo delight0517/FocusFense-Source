@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/chat_schedule_intent.dart';
+import '../services/ai_router_schedule_interpreter.dart';
 import '../services/build_identity_service.dart';
 import '../services/chat_schedule_apply_service.dart';
 import '../services/chat_schedule_audit_log_service.dart';
@@ -31,6 +32,7 @@ class ChatScheduleEntryCard extends StatelessWidget {
   final VoidCallback onApplied;
 
   static const List<(String, String)> _examples = <(String, String)>[
+    ('열린 앱·스케줄', '지금 내 컴퓨터에 열려있는 앱이랑 등록된 스케줄 알려줘'),
     ('SNS 업무시간', '평일 9시부터 18시까지 SNS 막아줘'),
     ('게임 야간', '매일 밤 10시부터 새벽 2시까지 게임 막아줘'),
     ('인터넷 야간', '앞으로 인터넷 브라우저 인터넷을 밤 11시부터 다음날 7시까지 막아줘'),
@@ -210,7 +212,11 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
   String? _lastMessage;
   String? _resolution;
   String? _parserMessage;
+  List<ChatResolvedAppTarget> _resolvedApps = const <ChatResolvedAppTarget>[];
   bool _openAiApiConnected = false;
+  final List<String> _liveSteps = <String>[];
+  DateTime? _thinkingStartedAt;
+  Timer? _thinkingTickTimer;
 
   /// Groups every turn in this panel's lifetime under one id so the audit
   /// log can answer "which conversation was this schedule formed at the end
@@ -234,6 +240,7 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
   @override
   void dispose() {
     _pendingTimer?.cancel();
+    _thinkingTickTimer?.cancel();
     _controller.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -295,11 +302,16 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
       return decoded.whereType<Map>().map((Object? m) {
         final Map<Object?, Object?> map = m as Map<Object?, Object?>;
         final String? kind = map['kind'] as String?;
+        final Object? rawSteps = map['thoughtSteps'];
+        final List<String> steps = rawSteps is List
+            ? rawSteps.map((Object? s) => '$s').toList()
+            : const <String>[];
         return _ChatLine(
           fromUser: map['fromUser'] == true,
           text: '${map['text']}',
           kind: kind,
           actions: _actionsForKind(kind),
+          thoughtSteps: steps,
         );
       }).toList();
     } catch (_) {
@@ -316,6 +328,7 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
               'fromUser': l.fromUser,
               'text': l.text,
               'kind': l.kind,
+              if (l.thoughtSteps.isNotEmpty) 'thoughtSteps': l.thoughtSteps,
             },
           )
           .toList();
@@ -394,13 +407,36 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
   }
 
   Future<void> _runPreview(String message) async {
+    _thinkingTickTimer?.cancel();
     setState(() {
       _busy = true;
       _error = null;
       _preview = null;
+      _resolvedApps = const <ChatResolvedAppTarget>[];
+      _liveSteps
+        ..clear()
+        ..add('🚀 Mini OnlyChat 요청을 분석할 준비를 하는 중...');
+      _thinkingStartedAt = DateTime.now();
     });
+    _thinkingTickTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (mounted && _busy) setState(() {});
+    });
+    _scrollToBottom();
+
+    void pushStep(String sentence) {
+      if (!mounted) return;
+      setState(() {
+        _liveSteps.add(sentence);
+      });
+      _scrollToBottom();
+    }
+
     try {
       String? parserMessage;
+      MiniOnlyChatAgentResult? agentResult;
+      List<ChatResolvedAppTarget> resolvedApps = const <ChatResolvedAppTarget>[];
+      final List<String> recordedSteps = <String>[];
+
       if (!ChatScheduleIntentParser.isYoutubeBudgetExemptionRequest(message) &&
           await ChatGptPlanService.instance.hasConnection) {
         final List<_ChatLine> contextLines = _lines
@@ -413,29 +449,67 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
                   '${line.fromUser ? '사용자' : 'Focus Fense'}: ${line.text}',
             )
             .join('\n');
-        parserMessage = await ChatGptPlanService.instance
-            .normalizeScheduleRequest(
-              message: message,
-              recentConversation: recent,
-              currentSchedule: widget.scopedScheduleName ?? '',
+        agentResult = await ChatGptPlanService.instance.runScheduleAgent(
+          message: message,
+          recentConversation: recent,
+          currentSchedule: widget.scopedScheduleName ?? '',
+          onProgress: (String sentence) {
+            recordedSteps.add(sentence);
+            pushStep(sentence);
+          },
+        );
+        parserMessage = agentResult.commandText;
+        resolvedApps = agentResult.resolvedApps;
+
+        if (!agentResult.hasCommand) {
+          if (!mounted) return;
+          setState(() {
+            _parserMessage = null;
+            _resolvedApps = const <ChatResolvedAppTarget>[];
+            _preview = null;
+            _lastMessage = null;
+            _controller.clear();
+            _lines.add(
+              _ChatLine(
+                fromUser: false,
+                text: agentResult!.replyText,
+                thoughtSteps: List<String>.unmodifiable(recordedSteps),
+              ),
             );
+          });
+          unawaited(_persistLines());
+          _scrollToBottom();
+          return;
+        }
+      } else {
+        const String localStep = '📋 로컬 스케줄 규칙 해석기로 요청을 분석하는 중...';
+        recordedSteps.add(localStep);
+        pushStep(localStep);
       }
+
+      const String buildPreviewStep = '✅ 스케줄 규칙 검증 및 미리보기 카드를 구성하는 중...';
+      recordedSteps.add(buildPreviewStep);
+      pushStep(buildPreviewStep);
+
       final ChatSchedulePreview p = await ChatScheduleApplyService.instance
           .preview(
             message,
             resolution: _resolution,
             forceScheduleId: widget.scopedScheduleId,
             parserMessage: parserMessage,
+            resolvedApps: resolvedApps,
           );
       if (!mounted) return;
+      final String replyLead = (agentResult?.replyText ?? '').trim();
       setState(() {
         _parserMessage = parserMessage;
+        _resolvedApps = resolvedApps;
         _preview = p;
         _lines.add(
           _ChatLine(
             fromUser: false,
-            text:
-                '${parserMessage == null ? '' : 'ChatGPT 해석: $parserMessage\n\n'}${p.summary}',
+            text: replyLead.isEmpty ? p.summary : '$replyLead\n\n${p.summary}',
+            thoughtSteps: List<String>.unmodifiable(recordedSteps),
           ),
         );
       });
@@ -445,12 +519,27 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
       if (!mounted) return;
       setState(() {
         _error = '$e'.replaceFirst('FormatException: ', '');
-        _lines.add(_ChatLine(fromUser: false, text: _error!));
+        _lines.add(
+          _ChatLine(
+            fromUser: false,
+            text: _error!,
+            thoughtSteps: _liveSteps.length > 1
+                ? List<String>.unmodifiable(_liveSteps)
+                : const <String>[],
+          ),
+        );
       });
       unawaited(_persistLines());
       _scrollToBottom();
     } finally {
-      if (mounted) setState(() => _busy = false);
+      _thinkingTickTimer?.cancel();
+      _thinkingTickTimer = null;
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _thinkingStartedAt = null;
+        });
+      }
     }
   }
 
@@ -476,6 +565,7 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
             resolution: resolution,
             forceScheduleId: widget.scopedScheduleId,
             parserMessage: _parserMessage,
+            resolvedApps: _resolvedApps,
           );
       if (!mounted) return;
       setState(() {
@@ -485,6 +575,7 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
         _resolution = null;
         _lastMessage = null;
         _parserMessage = null;
+        _resolvedApps = const <ChatResolvedAppTarget>[];
       });
       unawaited(_persistLines());
       _scrollToBottom();
@@ -638,6 +729,9 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
       _error = null;
       _lastMessage = null;
       _resolution = null;
+      _parserMessage = null;
+      _resolvedApps = const <ChatResolvedAppTarget>[];
+      _liveSteps.clear();
       _controller.clear();
     });
     await _persistLines();
@@ -744,6 +838,11 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
                   runSpacing: 6,
                   children: <Widget>[
                     _ExampleButton(
+                      label: '열린 앱·스케줄',
+                      value: '지금 내 컴퓨터에 열려있는 앱이랑 등록된 스케줄 알려줘',
+                      onPick: _useExample,
+                    ),
+                    _ExampleButton(
                       label: 'SNS 업무시간',
                       value: '평일 9시부터 18시까지 SNS 막아줘',
                       onPick: _useExample,
@@ -775,10 +874,25 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
               child: ListView.separated(
                 controller: _scrollController,
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                itemCount: _lines.length,
+                itemCount:
+                    _lines.length + (_busy && _liveSteps.isNotEmpty ? 1 : 0),
                 separatorBuilder: (BuildContext context, int index) =>
                     const SizedBox(height: 10),
                 itemBuilder: (BuildContext context, int index) {
+                  if (index >= _lines.length) {
+                    return Align(
+                      alignment: Alignment.centerLeft,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: MediaQuery.of(context).size.width * 0.82,
+                        ),
+                        child: _AgentThinkingCard(
+                          steps: _liveSteps,
+                          startedAt: _thinkingStartedAt,
+                        ),
+                      ),
+                    );
+                  }
                   final _ChatLine line = _lines[index];
                   return Align(
                     alignment: line.fromUser
@@ -807,6 +921,13 @@ class _ChatScheduleFullScreenState extends State<ChatScheduleFullScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisSize: MainAxisSize.min,
                             children: <Widget>[
+                              if (!line.fromUser &&
+                                  line.thoughtSteps.isNotEmpty) ...<Widget>[
+                                _ThoughtStepsAccordion(
+                                  steps: line.thoughtSteps,
+                                ),
+                                const SizedBox(height: 6),
+                              ],
                               Text(
                                 line.text,
                                 style: Theme.of(
@@ -1234,15 +1355,174 @@ class _ChipText extends StatelessWidget {
   }
 }
 
+class _AgentThinkingCard extends StatelessWidget {
+  const _AgentThinkingCard({required this.steps, this.startedAt});
+
+  final List<String> steps;
+  final DateTime? startedAt;
+
+  @override
+  Widget build(BuildContext context) {
+    final Duration elapsed = startedAt == null
+        ? Duration.zero
+        : DateTime.now().difference(startedAt!);
+    final String sec = (elapsed.inMilliseconds / 1000).toStringAsFixed(1);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: AppColors.accent.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppColors.accent.withValues(alpha: 0.28)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  'Mini OnlyChat 생각·탐색 중 · ${sec}s',
+                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.accent,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            for (int i = 0; i < steps.length; i++)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      i == steps.length - 1 ? '› ' : '✓ ',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: i == steps.length - 1
+                            ? AppColors.accent
+                            : AppColors.muted,
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        steps[i],
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          height: 1.35,
+                          color: i == steps.length - 1
+                              ? AppColors.ink
+                              : AppColors.muted,
+                          fontWeight: i == steps.length - 1
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ThoughtStepsAccordion extends StatefulWidget {
+  const _ThoughtStepsAccordion({required this.steps});
+  final List<String> steps;
+
+  @override
+  State<_ThoughtStepsAccordion> createState() => _ThoughtStepsAccordionState();
+}
+
+class _ThoughtStepsAccordionState extends State<_ThoughtStepsAccordion> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.72),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppColors.muted.withValues(alpha: 0.2)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  const Icon(Icons.psychology_outlined, size: 15),
+                  const SizedBox(width: 6),
+                  Text(
+                    '생각·탐색 과정 ${widget.steps.length}단계',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.muted,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    _expanded ? Icons.expand_less : Icons.expand_more,
+                    size: 16,
+                    color: AppColors.muted,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_expanded)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: widget.steps
+                    .map(
+                      (String step) => Padding(
+                        padding: const EdgeInsets.only(top: 3),
+                        child: Text(
+                          step,
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: AppColors.muted, height: 1.3),
+                        ),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 final class _ChatLine {
   const _ChatLine({
     required this.fromUser,
     required this.text,
     this.actions = const <_ChatAction>[],
     this.kind,
+    this.thoughtSteps = const <String>[],
   });
   final bool fromUser;
   final String text;
+  final List<String> thoughtSteps;
 
   /// Inline "easy response" buttons rendered under this line (e.g. the
   /// Time Lock nudge's "왜 권장하나요?" — tapping answers immediately with no

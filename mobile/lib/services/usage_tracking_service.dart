@@ -11,8 +11,13 @@ import 'game_daily_budget_service.dart';
 import 'game_budget_overlay_service.dart';
 import 'local_database.dart';
 import 'locale_controller.dart';
+import 'mac_app_block_service.dart';
+import 'reward_delay_gate_service.dart';
+import '../models/block_app.dart';
 import 'usage_bucket_config_service.dart';
 import 'usage_quota_enforcer_service.dart';
+import 'study_youtube_context_service.dart';
+import 'windows_app_block_service.dart';
 
 /// Polls the macOS frontmost app into period buckets; web hosts via ingest server.
 final class UsageTrackingService {
@@ -46,6 +51,7 @@ final class UsageTrackingService {
 
   void start() {
     if (!Platform.isMacOS && !Platform.isWindows) return;
+    StudyYoutubeContextService.instance.resetObservation();
     _timer?.cancel();
     _lastTick = DateTime.now();
     // Foreground accounting, not a diagnostic probe: one in-process native read,
@@ -65,6 +71,7 @@ final class UsageTrackingService {
     _lastTick = null;
     _previous = null;
     _foregroundRemainderMs = 0;
+    StudyYoutubeContextService.instance.resetObservation();
   }
 
   Future<void> _pulse() async {
@@ -78,6 +85,7 @@ final class UsageTrackingService {
       if (dt < 1) return;
       // Sleep / debugger pauses should not credit minutes of arbitrary app time.
       if (dt > (Platform.isWindows ? 15 : 45)) {
+        StudyYoutubeContextService.instance.resetObservation();
         _previous = null;
         _foregroundRemainderMs = 0;
         return;
@@ -88,7 +96,11 @@ final class UsageTrackingService {
       final FrontmostAppSnapshot? previous = _previous;
       _previous = snap;
       if (snap == null) {
+        StudyYoutubeContextService.instance.resetObservation();
         _foregroundRemainderMs = 0;
+        if (Platform.isWindows) {
+          await GameBudgetOverlayService.instance.hide();
+        }
         return;
       }
       // A sampled app switch has unknown timing: never assign the full interval
@@ -99,21 +111,67 @@ final class UsageTrackingService {
         elapsedSeconds: dt,
         maxGapSeconds: Platform.isWindows ? 15 : 45,
       );
-      if (dt == 0) {
+      if (dt > 0) {
+        final int elapsedMs =
+            now.difference(last).inMilliseconds + _foregroundRemainderMs;
+        dt = elapsedMs ~/ 1000;
+        _foregroundRemainderMs = elapsedMs % 1000;
+      } else {
         _foregroundRemainderMs = 0;
-        return;
       }
-      final int elapsedMs =
-          now.difference(last).inMilliseconds + _foregroundRemainderMs;
-      dt = elapsedMs ~/ 1000;
-      _foregroundRemainderMs = elapsedMs % 1000;
       if (snap.bundleId == _kHostBundleId) return;
 
       final String subject = LocalDatabase.usageSubjectForApp(
         snap.bundleId,
         snap.localizedName,
       );
+      final Set<String> recordedSubjects = <String>{};
       try {
+        final String bundleLower = snap.bundleId.toLowerCase();
+        final bool isFfSanctuary =
+            (Platform.isWindows &&
+                bundleLower.contains('robloxplayerbeta.exe') &&
+                await WindowsAppBlockService.instance.isFocusFenceSanctuaryPid(
+                  snap.processIdentifier,
+                )) ||
+            (Platform.isMacOS &&
+                bundleLower.contains('roblox') &&
+                await MacAppBlockService.instance.isSanctuaryPid(
+                  snap.processIdentifier,
+                ));
+        if (Platform.isWindows && dt > 0) {
+          // Keep ordinary foreground app time visible even when the app is not
+          // a reward-gate target or a quota-limited app. The same verified
+          // foreground identity and bounded sample used by game caps applies.
+          final int ph = await UsageBucketConfigService.instance
+              .getPeriodHours();
+          await LocalDatabase.instance.addUsageSeconds(
+            subject,
+            dt,
+            now,
+            periodHours: ph,
+            background: false,
+          );
+          recordedSubjects.add(subject);
+        }
+        await RewardDelayGateService.instance.refreshGateCacheIfStale();
+        if (Platform.isWindows) {
+          final String appExe = BlockApp.normalizeExeName(
+            snap.bundleId.replaceFirst(RegExp(r'^win\|', caseSensitive: false), ''),
+          );
+          await StudyYoutubeContextService.instance.observeApp(
+            isStudyApp: RewardDelayGateService.instance.isTrackedWindowsApp(appExe),
+            observedAt: now,
+          );
+        }
+        // A Roblox process/place match proves only that Desktop Expedition is
+        // open; it does not prove the player is inside a mini-game. Never add the
+        // entire FF experience session to FocusFence's game-minute pool. The
+        // Roblox server remains authoritative for mini-game rounds and quotas.
+        if (isFfSanctuary) {
+          await GameBudgetOverlayService.instance.hide();
+          return;
+        }
         final bool pooledGame = await GameDailyBudgetService.instance
             .onForegroundUsage(
               bundleId: snap.bundleId,
@@ -136,15 +194,65 @@ final class UsageTrackingService {
           return;
         }
         if (Platform.isWindows) {
-          await GameBudgetOverlayService.instance.hide();
-          // Use the process identity (for example UnrealEditor.exe), not its
-          // localized display label, so the first-run choice is saved per app.
-          await _askToIncludeFirstRunGame(
-            snap.bundleId,
-            executablePath: snap.executablePath,
+          final String exe = BlockApp.normalizeExeName(
+            snap.bundleId.replaceFirst(
+              RegExp(r'^win\|', caseSensitive: false),
+              '',
+            ),
           );
+          final List<Map<String, Object?>> appLimits =
+              await UsageQuotaEnforcerService.instance.activeLimitsForExe(exe);
+          final bool isRewardDelayStudyApp = RewardDelayGateService.instance
+              .isTrackedWindowsApp(exe);
+          if (appLimits.isNotEmpty) {
+            if (dt > 0) {
+              final int ph = await UsageBucketConfigService.instance
+                  .getPeriodHours();
+              for (final Map<String, Object?> row in appLimits) {
+                final String limitSubject = '${row['subject'] ?? ''}'.trim();
+                if (limitSubject.isEmpty ||
+                    !recordedSubjects.add(limitSubject)) {
+                  continue;
+                }
+                await LocalDatabase.instance.addUsageSeconds(
+                  limitSubject,
+                  dt,
+                  now,
+                  periodHours: ph,
+                  background: false,
+                );
+                await UsageQuotaEnforcerService.instance.onUsageRecorded(
+                  limitSubject,
+                  dt,
+                );
+              }
+            }
+            final ({int remainingSeconds, String label, bool locked})?
+            appBudget = await UsageQuotaEnforcerService.instance
+                .activeWindowsAppBudgetForExe(exe);
+            if (appBudget != null) {
+              await GameBudgetOverlayService.instance.show(
+                processId: snap.processIdentifier,
+                remainingSeconds: appBudget.remainingSeconds,
+                label: appBudget.label,
+              );
+            } else {
+              await GameBudgetOverlayService.instance.hide();
+            }
+            return;
+          }
+          await GameBudgetOverlayService.instance.hide();
+          if (dt > 0 && !isRewardDelayStudyApp) {
+            // Use the process identity (for example UnrealEditor.exe), not its
+            // localized display label, so the first-run choice is saved per app.
+            await _askToIncludeFirstRunGame(
+              snap.bundleId,
+              executablePath: snap.executablePath,
+            );
+          }
           return;
         }
+        if (dt == 0) return;
         // Windows previously had no ordinary per-app recording. Keep browser
         // ingest/global-cap semantics unchanged; only the new game pool is added.
         final int ph = await UsageBucketConfigService.instance.getPeriodHours();

@@ -21,7 +21,7 @@ final class BackgroundApplyService {
   Future<MacBlockResult> runHostsRepair({
     required String reason,
     String component = 'background_apply',
-    bool easyMode = false,
+    bool easyMode = true,
     String? verifyHost,
     bool showFooterProgress = false,
   }) async {

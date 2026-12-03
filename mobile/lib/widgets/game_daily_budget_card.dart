@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../localization/app_i18n.dart';
 import '../services/game_daily_budget_service.dart';
@@ -32,6 +34,8 @@ class _GameDailyBudgetCardState extends State<GameDailyBudgetCard> {
   bool _enabled = false, _busy = true;
   String? _notice;
   bool _noticeError = false;
+  Timer? _cooldownTimer;
+  int _liveCooldownSeconds = 0;
 
   static const _words = <String, Map<String, String>>{
     'en': {
@@ -58,6 +62,12 @@ class _GameDailyBudgetCardState extends State<GameDailyBudgetCard> {
           'Enter a daily limit of 1–1440 minutes and a warning between 0 and the limit.',
       'locked':
           'Lock Mode prevents disabling or weakening the current allowance.',
+      'cooldownRequired':
+          'Turning off or increasing the game limit requires a 30-minute delay. Tightening applies immediately.',
+      'cooldownStart': 'Start 30-min delay',
+      'cooldownCancel': 'Cancel delay',
+      'cooldownWaiting': 'Delay in progress',
+      'cooldownOpen': '5-min edit window open',
       'minute': 'min',
       'second': 's',
     },
@@ -79,6 +89,12 @@ class _GameDailyBudgetCardState extends State<GameDailyBudgetCard> {
       'error': '설정을 적용하지 못했습니다. 잠금 상태와 입력값을 확인해 주세요.',
       'invalid': '하루 한도는 1~1440분, 경고 시간은 0분부터 하루 한도 사이로 입력해 주세요.',
       'locked': '잠금 중에는 현재 제한을 끄거나 약하게 바꿀 수 없습니다.',
+      'cooldownRequired':
+          '게임 제한을 끄거나 허용 시간을 늘리려면 30분 대기 후 수정해야 합니다. (제한 강화/시간 줄이기는 즉시 적용)',
+      'cooldownStart': '30분 대기 시작',
+      'cooldownCancel': '대기 취소',
+      'cooldownWaiting': '해제/완화 대기 중',
+      'cooldownOpen': '수정 가능 창 열림 (저장 시 재잠금)',
       'minute': '분',
       'second': '초',
     },
@@ -188,9 +204,32 @@ class _GameDailyBudgetCardState extends State<GameDailyBudgetCard> {
 
   @override
   void dispose() {
+    _cooldownTimer?.cancel();
     _minutes.dispose();
     _warning.dispose();
     super.dispose();
+  }
+
+  void _syncCooldownTimer(Map<String, Object?> value) {
+    _cooldownTimer?.cancel();
+    _cooldownTimer = null;
+    final String phase = '${value['weakeningPhase'] ?? 'open'}';
+    final int rem = (value['weakeningRemainingSeconds'] as int?) ?? 0;
+    _liveCooldownSeconds = rem;
+    if ((phase == 'countdown' || phase == 'editWindow') && rem > 0) {
+      _cooldownTimer = Timer.periodic(const Duration(seconds: 1), (Timer t) {
+        if (!mounted) {
+          t.cancel();
+          return;
+        }
+        if (_liveCooldownSeconds <= 1) {
+          t.cancel();
+          _refresh();
+        } else {
+          setState(() => --_liveCooldownSeconds);
+        }
+      });
+    }
   }
 
   Future<void> _refresh() async {
@@ -199,6 +238,7 @@ class _GameDailyBudgetCardState extends State<GameDailyBudgetCard> {
           await (widget.readStatus?.call() ??
               GameDailyBudgetService.instance.status());
       if (!mounted) return;
+      _syncCooldownTimer(value);
       setState(() {
         _status = value;
         _enabled = value['enabled'] == true;
@@ -217,6 +257,59 @@ class _GameDailyBudgetCardState extends State<GameDailyBudgetCard> {
     }
   }
 
+  Future<void> _requestCooldown() async {
+    setState(() {
+      _busy = true;
+      _notice = null;
+    });
+    try {
+      final value = await GameDailyBudgetService.instance.requestWeakeningUnlock();
+      if (!mounted) return;
+      _syncCooldownTimer(value);
+      setState(() {
+        _status = value;
+        _busy = false;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _notice = 'error';
+          _noticeError = true;
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _cancelCooldown() async {
+    setState(() {
+      _busy = true;
+      _notice = null;
+    });
+    try {
+      final value = await GameDailyBudgetService.instance.cancelWeakeningUnlock();
+      if (!mounted) return;
+      _syncCooldownTimer(value);
+      setState(() {
+        _status = value;
+        _busy = false;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _notice = 'error';
+          _noticeError = true;
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  String _mmss(int seconds) {
+    final int s = seconds < 0 ? 0 : seconds;
+    return '${(s ~/ 60).toString().padLeft(2, '0')}:${(s % 60).toString().padLeft(2, '0')}';
+  }
+
   List<String> get _targets =>
       ((_status?['targets'] as List?) ?? const []).whereType<String>().toList();
 
@@ -231,6 +324,19 @@ class _GameDailyBudgetCardState extends State<GameDailyBudgetCard> {
         warning >= minutes) {
       setState(() {
         _notice = 'invalid';
+        _noticeError = true;
+      });
+      return;
+    }
+    final bool currentlyEnabled = _status?['enabled'] == true;
+    final int currentMax = (_status?['maxMinutes'] as int?) ?? minutes;
+    final bool canWeakenNow = _status?['canWeakenNow'] == true;
+    final bool isWeakening =
+        currentlyEnabled && (!_enabled || minutes > currentMax);
+    if (isWeakening && !canWeakenNow) {
+      setState(() {
+        _enabled = currentlyEnabled;
+        _notice = 'cooldownRequired';
         _noticeError = true;
       });
       return;
@@ -332,11 +438,57 @@ class _GameDailyBudgetCardState extends State<GameDailyBudgetCard> {
                   padding: const EdgeInsets.only(top: 8),
                   child: Text(_t('locked')),
                 ),
+              if (_status!['enabled'] == true &&
+                  _status!['settingsLocked'] != true) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(8),
+                    color: Theme.of(context).colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.45),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.hourglass_top, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          switch ('${_status!['weakeningPhase'] ?? 'locked'}') {
+                            'countdown' =>
+                              '${_t('cooldownWaiting')} · ${_mmss(_liveCooldownSeconds)}',
+                            'editWindow' =>
+                              '${_t('cooldownOpen')} · ${_mmss(_liveCooldownSeconds)}',
+                            _ => _t('cooldownRequired'),
+                          },
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      if ('${_status!['weakeningPhase'] ?? 'locked'}' ==
+                          'locked')
+                        OutlinedButton(
+                          onPressed: _busy ? null : _requestCooldown,
+                          child: Text(_t('cooldownStart')),
+                        )
+                      else if ('${_status!['weakeningPhase'] ?? ''}' ==
+                          'countdown')
+                        TextButton(
+                          onPressed: _busy ? null : _cancelCooldown,
+                          child: Text(_t('cooldownCancel')),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: Text(_t('enabled')),
                 value: _enabled,
-                onChanged: _busy || _status!['settingsLocked'] == true
+                onChanged: _busy ||
+                        _status!['settingsLocked'] == true ||
+                        (_status!['enabled'] == true &&
+                            _status!['canWeakenNow'] != true)
                     ? null
                     : (value) => setState(() => _enabled = value),
               ),

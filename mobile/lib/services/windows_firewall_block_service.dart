@@ -461,19 +461,15 @@ if ($rules.Count -gt 0) { Write-Output 'YES' } else { Write-Output 'NO' }
       lines.writeln('exit /b 0');
       await File(batPath).writeAsString(lines.toString(), flush: true);
 
+      // Do not scatter .bat shortcuts onto the user's Desktop; remove any legacy copy.
       final String? profile = Platform.environment['USERPROFILE'];
       if (profile != null) {
-        final String desktop = p.join(profile, 'Desktop');
-        final String shortcut = p.join(
-          desktop,
-          '6 VPN Blocker - firewall 적용 (관리자).bat',
+        final File legacyShortcut = File(
+          p.join(profile, 'Desktop', '6 VPN Blocker - firewall 적용 (관리자).bat'),
         );
-        await File(shortcut).writeAsString(
-          '@echo off\r\n'
-          'powershell -NoProfile -ExecutionPolicy Bypass -Command '
-          '"Start-Process -FilePath \'$batPath\' -Verb RunAs"\r\n',
-          flush: true,
-        );
+        if (await legacyShortcut.exists()) {
+          await legacyShortcut.delete();
+        }
       }
       return batPath;
     } catch (_) {

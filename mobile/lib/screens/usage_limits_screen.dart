@@ -76,6 +76,56 @@ class _UsageLimitsScreenState extends State<UsageLimitsScreen> {
     return '${_fmtClock(t)}–${_fmtClock(end)}';
   }
 
+  Set<String> get _duplicatedActiveSubjects {
+    final Map<String, int> counts = <String, int>{};
+    for (final Map<String, Object?> row in _limits) {
+      if ((row['enabled'] as int? ?? 1) != 1) continue;
+      final String subject = '${row['subject'] ?? ''}'.trim().toLowerCase();
+      if (subject.isEmpty) continue;
+      counts.update(subject, (int count) => count + 1, ifAbsent: () => 1);
+    }
+    return counts.entries
+        .where((MapEntry<String, int> entry) => entry.value > 1)
+        .map((MapEntry<String, int> entry) => entry.key)
+        .toSet();
+  }
+
+  int _activeLimitCountForSubject(String subject) {
+    final String normalized = subject.trim().toLowerCase();
+    return _limits.where((Map<String, Object?> row) {
+      return (row['enabled'] as int? ?? 1) == 1 &&
+          '${row['subject'] ?? ''}'.trim().toLowerCase() == normalized;
+    }).length;
+  }
+
+  Future<void> _setLimitEnabled(
+    Map<String, Object?> row,
+    bool enabled,
+  ) async {
+    final bool canEdit = await _policy.canEditLimitsNow();
+    if (!mounted) return;
+    if (!canEdit) {
+      await _explainLocked();
+      return;
+    }
+    await _db.upsertUsageLimit(
+      id: row['id']! as String,
+      subject: row['subject']! as String,
+      displayLabel: row['display_label']! as String,
+      maxSecondsPerDay: (row['max_seconds_per_day'] as int?) ?? 900,
+      quotaMode: '${row['quota_mode'] ?? 'daily'}',
+      windowSeconds: (row['window_seconds'] as int?) ?? 10800,
+      sessionMaxSeconds: (row['session_max_seconds'] as int?) ?? 0,
+      sessionPeriodSeconds: (row['session_period_seconds'] as int?) ?? 1800,
+      windowStartHour: (row['window_start_hour'] as int?) ?? -1,
+      windowEndHour: (row['window_end_hour'] as int?) ?? -1,
+      maxSecondsPerHour: (row['max_seconds_per_hour'] as int?) ?? 900,
+      enabled: enabled,
+    );
+    await UsageQuotaEnforcerService.instance.evaluateAndApply();
+    await _reload();
+  }
+
   Future<void> _addWebHostLimit() async {
     final bool ok = await _policy.canEditLimitsNow();
     if (!mounted) return;
@@ -665,6 +715,21 @@ class _UsageLimitsScreenState extends State<UsageLimitsScreen> {
                         .textTheme
                         .titleMedium
                         ?.copyWith(fontWeight: FontWeight.w700)),
+                if (_duplicatedActiveSubjects.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Card(
+                    color: AppColors.warning.withValues(alpha: 0.12),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Text(
+                        '⚠️ ${_duplicatedActiveSubjects.length}개 대상에 활성 시간 한도가 겹칩니다. '
+                        '같은 앱에 여러 한도가 켜져 있으면 남은 시간이 가장 적은 제한이 먼저 적용될 수 있어요. '
+                        '각 항목의 경고와 스위치로 중복 여부를 확인하고 필요한 한도만 켜 두세요.',
+                        style: const TextStyle(height: 1.4),
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 8),
                 if (_limits.isEmpty)
                   const Text('아직 상한이 없습니다.',
@@ -672,6 +737,10 @@ class _UsageLimitsScreenState extends State<UsageLimitsScreen> {
                 else
                   ..._limits.map((Map<String, Object?> r) {
                     final String sid = r['subject']! as String;
+                    final bool enabled = (r['enabled'] as int? ?? 1) == 1;
+                    final int duplicateCount = enabled
+                        ? _activeLimitCountForSubject(sid)
+                        : 0;
                     return FutureBuilder<QuotaStatus?>(
                       future: UsageQuotaEnforcerService.instance
                           .statusForLimit(r),
@@ -701,20 +770,39 @@ class _UsageLimitsScreenState extends State<UsageLimitsScreen> {
                           child: ListTile(
                             title: Text(r['display_label']! as String),
                             subtitle: Text(
-                              isFgWindow
+                              '${duplicateCount > 1 ? '⚠️ 같은 대상에 활성 한도 ${duplicateCount}개 · ' : ''}'
+                              '${isFgWindow
                                   ? (locked
                                       ? '🔒 화면 시청 잠김 (${_fmtClock(DateTime(0, 1, 1, startH))}–${_fmtClock(DateTime(0, 1, 1, endH))}) — 백그라운드 재생은 계속 가능'
                                       : '야간(${_fmtClock(DateTime(0, 1, 1, startH))}–${_fmtClock(DateTime(0, 1, 1, endH))}) 시간당 ${_fmtDur(cap)} · 이번 시간 ${_fmtDur(used)} · 백그라운드 무제한')
                                   : (locked
                                       ? '🔒 잠김 ($modeLabel) — DNS 차단 중'
-                                      : '$modeLabel · ${_fmtDur(used)} / ${_fmtDur(cap)} · 남음 ${_fmtDur(st?.remainingSeconds ?? 0)}'),
+                                      : '$modeLabel · ${_fmtDur(used)} / ${_fmtDur(cap)} · 남음 ${_fmtDur(st?.remainingSeconds ?? 0)}')}',
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: locked ? AppColors.danger : AppColors.muted,
-                                fontWeight:
-                                    locked ? FontWeight.w700 : FontWeight.w400,
+                                color: locked
+                                    ? AppColors.danger
+                                    : duplicateCount > 1
+                                        ? AppColors.warning
+                                        : AppColors.muted,
+                                fontWeight: locked || duplicateCount > 1
+                                    ? FontWeight.w700
+                                    : FontWeight.w400,
                               ),
                             ),
-                            trailing: PopupMenuButton<String>(
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Tooltip(
+                                  message: enabled ? '이 한도 끄기' : '이 한도 켜기',
+                                  child: Switch(
+                                    value: enabled,
+                                    onChanged: (bool value) =>
+                                        _setLimitEnabled(r, value),
+                                  ),
+                                ),
+                                PopupMenuButton<String>(
                               onSelected: (String v) {
                                 if (v == 'edit') _editLimit(r);
                                 if (v == 'del') _deleteLimit(r['id']! as String);
@@ -734,6 +822,8 @@ class _UsageLimitsScreenState extends State<UsageLimitsScreen> {
                                 PopupMenuItem<String>(
                                   value: 'del',
                                   child: Text('삭제'),
+                                ),
+                              ],
                                 ),
                               ],
                             ),
@@ -793,3 +883,4 @@ class _UsageLimitsScreenState extends State<UsageLimitsScreen> {
     );
   }
 }
+

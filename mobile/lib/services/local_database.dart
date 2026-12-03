@@ -86,7 +86,7 @@ final class LocalDatabase {
     final String path = p.join(dir.path, 'six_clean_room.db');
     _db = await openDatabase(
       path,
-      version: 15,
+      version: 16,
       onCreate: (Database db, int version) async {
         await _createV2Schema(db);
         await _createV3Schema(db);
@@ -105,6 +105,7 @@ final class LocalDatabase {
         await _ensureRulesMeta(db);
         await _seedDefaultSerpIfEmpty(db);
         await _seedNightlyForegroundLimitsIfEmpty(db);
+        await _seedChatGptDesktopLimitIfMissing(db);
       },
       onUpgrade: (Database db, int oldVersion, int newVersion) async {
         if (oldVersion < 2) await _upgradeToV2(db);
@@ -121,6 +122,7 @@ final class LocalDatabase {
         if (oldVersion < 13) await _upgradeToV13(db);
         if (oldVersion < 14) await _upgradeToV14(db);
         if (oldVersion < 15) await _upgradeToV15(db);
+        if (oldVersion < 16) await _seedChatGptDesktopLimitIfMissing(db);
       },
     );
     return _db!;
@@ -609,6 +611,36 @@ CREATE TABLE IF NOT EXISTS schedule_applied_presets (
     }
   }
 
+
+  /// Adds the desktop counterpart to the existing 2-hour ChatGPT web cap.
+  /// Only seeds when no quota for this executable exists, preserving user edits.
+  static Future<void> _seedChatGptDesktopLimitIfMissing(DatabaseExecutor db) async {
+    const String subject = 'app|win|chatgpt.exe';
+    final List<Map<String, Object?>> existing = await db.query(
+      'usage_limits',
+      where: 'subject = ?',
+      whereArgs: <Object>[subject],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) return;
+    await db.insert(
+      'usage_limits',
+      <String, Object?>{
+        'id': 'seed-ai-chatgpt-desktop-daily-2h',
+        'subject': subject,
+        'display_label': 'ChatGPT 데스크톱 (하루 2시간 한도)',
+        'max_seconds_per_day': 7200,
+        'quota_mode': 'daily',
+        'window_seconds': 10800,
+        'session_max_seconds': 0,
+        'session_period_seconds': 1800,
+        'enabled': 1,
+        'created_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+  }
+
   static Future<void> _seedDefaultSerpIfEmpty(DatabaseExecutor db) async {
     final int? n = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) AS c FROM serp_filters'));
     if ((n ?? 0) > 0) return;
@@ -832,6 +864,38 @@ CREATE TABLE IF NOT EXISTS schedule_applied_presets (
     if (patch.isEmpty) return;
     await db.update('keywords', patch, where: 'id = ?', whereArgs: <Object>[id]);
     _kickBackup();
+  }
+
+  /// Replaces one exact active keyword without changing its schedule, preset,
+  /// match mode, action, or enabled state. The transaction rejects collisions
+  /// and stale source rows.
+  Future<bool> replaceKeywordPattern({
+    required String id,
+    required String oldPattern,
+    required String newPattern,
+    required String scheduleId,
+    String? presetId,
+  }) async {
+    final Database db = await database;
+    final bool updated = await db.transaction<bool>((Transaction txn) async {
+      final int? duplicates = Sqflite.firstIntValue(
+        await txn.rawQuery(
+          'SELECT COUNT(*) AS c FROM keywords WHERE lower(pattern) = ? AND id != ? AND deleted_at IS NULL',
+          <Object>[newPattern.toLowerCase(), id],
+        ),
+      );
+      if ((duplicates ?? 0) > 0) return false;
+      final int count = await txn.update(
+        'keywords',
+        <String, Object?>{'pattern': newPattern},
+        where:
+            'id = ? AND lower(pattern) = ? AND schedule_id = ? AND preset_id IS ? AND deleted_at IS NULL',
+        whereArgs: <Object?>[id, oldPattern.toLowerCase(), scheduleId, presetId],
+      );
+      return count == 1;
+    });
+    if (updated) _kickBackup();
+    return updated;
   }
 
   /// Soft-delete: moves to Trash (auto-purged after 30 days).
@@ -1110,6 +1174,77 @@ CREATE TABLE IF NOT EXISTS schedule_applied_presets (
         whereArgs: <Object>[subject, bucketMs],
       );
     }
+  }
+
+  /// Monotonically raises `web|youtube.com` and `web|www.youtube.com` daily
+  /// and current-bucket counters to at least the cross-device combined total,
+  /// returning the resulting max daily seconds in the DB.
+  Future<int> applyYoutubeCombinedFloor({
+    required int dailySeconds,
+    required int hourlySeconds,
+    required DateTime nowLocal,
+    int periodHours = 1,
+  }) async {
+    final Database db = await database;
+    final int periodStartMs = UsageBucketConfigService.periodStartMs(
+      nowLocal,
+      periodHours,
+    );
+    final int dayMs = DateTime(
+      nowLocal.year,
+      nowLocal.month,
+      nowLocal.day,
+    ).millisecondsSinceEpoch;
+    int maxDaily = dailySeconds;
+    await db.transaction((Transaction txn) async {
+      for (final String subj in const <String>[
+        'web|youtube.com',
+        'web|www.youtube.com',
+      ]) {
+        final List<Map<String, Object?>> dRows = await txn.query(
+          'usage_daily',
+          columns: <String>['seconds'],
+          where: 'subject = ? AND day_start_ms = ?',
+          whereArgs: <Object>[subj, dayMs],
+          limit: 1,
+        );
+        final int curDaily =
+            dRows.isNotEmpty ? ((dRows.first['seconds'] as int?) ?? 0) : 0;
+        if (dailySeconds > curDaily) {
+          await _usageBump(
+            txn,
+            'usage_daily',
+            subj,
+            dayMs,
+            dailySeconds - curDaily,
+          );
+        }
+        final int effectiveDaily = curDaily > dailySeconds
+            ? curDaily
+            : dailySeconds;
+        if (effectiveDaily > maxDaily) maxDaily = effectiveDaily;
+
+        final List<Map<String, Object?>> hRows = await txn.query(
+          'usage_hourly',
+          columns: <String>['seconds'],
+          where: 'subject = ? AND hour_start_ms = ?',
+          whereArgs: <Object>[subj, periodStartMs],
+          limit: 1,
+        );
+        final int curHourly =
+            hRows.isNotEmpty ? ((hRows.first['seconds'] as int?) ?? 0) : 0;
+        if (hourlySeconds > curHourly) {
+          await _usageBump(
+            txn,
+            'usage_hourly',
+            subj,
+            periodStartMs,
+            hourlySeconds - curHourly,
+          );
+        }
+      }
+    });
+    return maxDaily;
   }
 
   Future<int> usageDailyTotal(String subject, DateTime dayLocal) async {
@@ -2442,3 +2577,5 @@ class RestoreCounts {
   final int serpFilters;
   final int searchQueryBlocks;
 }
+
+

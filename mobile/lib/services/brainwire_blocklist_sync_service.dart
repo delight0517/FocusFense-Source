@@ -13,6 +13,7 @@ import 'auth_browser_launcher.dart';
 
 import 'local_database.dart';
 import 'block_sync_service.dart';
+import '../pomodoro_app/pomodoro_bootstrap.dart';
 
 /// Private, app-owned Brainwire BlueCloud sync for schedules and blocking rules.
 /// Sync pauses while the app
@@ -216,6 +217,7 @@ final class BrainwireBlocklistSyncService with WidgetsBindingObserver {
       await prefs.setString(_accountKey, username);
       _status = 'BlueCloud 계정 연결됨 · $username';
       await syncNow();
+      unawaited(PomodoroBootstrap.syncBlueCloudFromFocusFence());
     } finally {
       await listener.cancel();
       await server.close(force: true);

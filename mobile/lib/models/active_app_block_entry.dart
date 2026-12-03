@@ -47,6 +47,10 @@ final class AppBlockContext {
     this.endsAt,
     this.maintenanceTitle,
     this.maintenanceDetail,
+    this.conditionTitle,
+    this.conditionSummary,
+    this.scheduleWindow,
+    this.releaseText,
     this.extraTags = const <AppBlockTag>[],
     this.browserReleaseHold = false,
   });
@@ -56,6 +60,10 @@ final class AppBlockContext {
   final DateTime? endsAt;
   final String? maintenanceTitle;
   final String? maintenanceDetail;
+  final String? conditionTitle;
+  final String? conditionSummary;
+  final String? scheduleWindow;
+  final String? releaseText;
   final List<AppBlockTag> extraTags;
   final bool browserReleaseHold;
 
@@ -96,8 +104,12 @@ final class AppBlockContext {
         ...other.scheduleLabels,
       }.toList(),
       endsAt: _earlierEnd(endsAt, other.endsAt),
-      maintenanceTitle: maintenanceTitle ?? other.maintenanceTitle,
-      maintenanceDetail: maintenanceDetail ?? other.maintenanceDetail,
+      maintenanceTitle: other.maintenanceTitle ?? maintenanceTitle,
+      maintenanceDetail: other.maintenanceDetail ?? maintenanceDetail,
+      conditionTitle: other.conditionTitle ?? conditionTitle,
+      conditionSummary: other.conditionSummary ?? conditionSummary,
+      scheduleWindow: scheduleWindow ?? other.scheduleWindow,
+      releaseText: releaseText ?? other.releaseText,
       extraTags: <AppBlockTag>{
         ...extraTags,
         ...other.extraTags,

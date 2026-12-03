@@ -2,14 +2,18 @@
 // Uses existing usage_daily/hourly rows, never a second process enforcement loop.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app_block_user_notice_service.dart';
 import 'backup_service.dart';
+import 'bedtime_slowdown_policy.dart';
+import '../pomodoro_app/services/cloud_account_service.dart';
 import 'block_sync_service.dart';
 import 'local_database.dart';
 import 'lock_policy_service.dart';
+import 'reward_delay_gate_service.dart';
 import 'usage_limit_policy_service.dart';
 
 typedef GameUsageReader = Future<int> Function(DateTime day);
@@ -25,6 +29,9 @@ final class GameDailyBudgetService {
       _notifyOverride = null,
       _lockedOverride = null;
   static final GameDailyBudgetService instance = GameDailyBudgetService._();
+
+  static const Duration kWeakeningCooldown = Duration(minutes: 30);
+  static const Duration kWeakeningEditWindow = Duration(minutes: 5);
 
   GameDailyBudgetService.forTesting({
     required DateTime Function() clock,
@@ -57,6 +64,9 @@ final class GameDailyBudgetService {
   String? _lockDay;
   String? _lastObservedExecutable;
   DateTime? _lastObservedAt;
+  DateTime? _lastCloudGameLockPushAt;
+  bool? _lastCloudGameLockEnforced;
+  bool? _lastCloudGameLocked;
 
   DateTime get _now => (_clock ?? DateTime.now)();
   static String _day(DateTime at) => '${at.year}-${at.month}-${at.day}';
@@ -183,9 +193,23 @@ final class GameDailyBudgetService {
   );
   int get _maxSeconds => (_config!['maxMinutes'] as int) * 60;
   int get _warningSeconds => (_config!['warningMinutes'] as int) * 60;
+  int get _weeklyMaxSeconds {
+    final Object? raw = _config?['weeklyMaxMinutes'];
+    if (raw is num && raw > 0) return raw.toInt() * 60;
+    return 0;
+  }
+
   Future<int> _read(DateTime at) => _readOverride != null
       ? _readOverride(at)
       : LocalDatabase.instance.usageDailyTotal(subject, at);
+
+  Future<int> _readTrailing7Days(DateTime now, int todayUsed) async {
+    int total = todayUsed;
+    for (int i = 1; i < 7; i++) {
+      total += await _read(now.subtract(Duration(days: i)));
+    }
+    return total;
+  }
   Future<void> _write(int seconds, DateTime at) => _writeOverride != null
       ? _writeOverride(seconds, at)
       : LocalDatabase.instance.addUsageSeconds(
@@ -250,10 +274,17 @@ final class GameDailyBudgetService {
         (!enabled ||
             maxMinutes > (_config!['maxMinutes'] as int) ||
             !_targets.every(next.contains));
-    if (weakening && await (_lockedOverride?.call() ?? _settingsLocked())) {
-      throw StateError(
-        'Game budget cannot be weakened while protection settings are locked',
-      );
+    if (weakening) {
+      final ({String phase, int remainingSeconds, bool canWeakenNow}) gate =
+          await _evaluateWeakeningGate(_now);
+      if (!gate.canWeakenNow) {
+        throw StateError(
+          gate.phase == 'globalLocked'
+              ? 'Game budget cannot be weakened while protection settings are locked'
+              : 'Game budget weakening requires completing the 30-minute cooldown first',
+        );
+      }
+      _config!.remove('weakeningUnlockRequestedAtMs');
     }
     _config!.addAll(<String, Object?>{
       'enabled': enabled,
@@ -306,24 +337,154 @@ final class GameDailyBudgetService {
         await LocalDatabase.instance.rulesMeta(),
       );
 
-  Future<Map<String, Object?>> status() => _exclusive(() async {
-    await _load();
+  Future<({String phase, int remainingSeconds, bool canWeakenNow})>
+      _evaluateWeakeningGate(DateTime now) async {
+    if (_config?['enabled'] != true) {
+      return (phase: 'open', remainingSeconds: 0, canWeakenNow: true);
+    }
+    final bool globalLocked = await (_lockedOverride?.call() ?? _settingsLocked());
+    if (globalLocked) {
+      return (phase: 'globalLocked', remainingSeconds: 0, canWeakenNow: false);
+    }
+    final Object? rawReq = _config?['weakeningUnlockRequestedAtMs'];
+    final int? reqMs = rawReq is int ? rawReq : null;
+    if (reqMs == null) {
+      return (phase: 'locked', remainingSeconds: 0, canWeakenNow: false);
+    }
+    final int elapsedMs = now.millisecondsSinceEpoch - reqMs;
+    final int cooldownMs = kWeakeningCooldown.inMilliseconds;
+    final int windowMs = kWeakeningEditWindow.inMilliseconds;
+    if (elapsedMs < 0) {
+      return (
+        phase: 'countdown',
+        remainingSeconds: kWeakeningCooldown.inSeconds,
+        canWeakenNow: false,
+      );
+    }
+    if (elapsedMs < cooldownMs) {
+      final int remSec = ((cooldownMs - elapsedMs) / 1000).ceil();
+      return (
+        phase: 'countdown',
+        remainingSeconds: remSec,
+        canWeakenNow: false,
+      );
+    }
+    if (elapsedMs < cooldownMs + windowMs) {
+      final int remSec = ((cooldownMs + windowMs - elapsedMs) / 1000).ceil();
+      return (
+        phase: 'editWindow',
+        remainingSeconds: remSec,
+        canWeakenNow: true,
+      );
+    }
+    _config?.remove('weakeningUnlockRequestedAtMs');
+    await _save();
+    return (phase: 'locked', remainingSeconds: 0, canWeakenNow: false);
+  }
+
+  Future<Map<String, Object?>> _buildStatusSnapshot() async {
+    final DateTime now = _now;
+    final ({String phase, int remainingSeconds, bool canWeakenNow}) gate =
+        await _evaluateWeakeningGate(now);
     return <String, Object?>{
       ...await _status(),
       'settingsLocked': await (_lockedOverride?.call() ?? _settingsLocked()),
+      'weakeningPhase': gate.phase,
+      'weakeningCooldownMinutes': kWeakeningCooldown.inMinutes,
+      'weakeningRemainingSeconds': gate.remainingSeconds,
+      'canWeakenNow': gate.canWeakenNow,
     };
+  }
+
+  Future<Map<String, Object?>> requestWeakeningUnlock() => _exclusive(() async {
+    await _load();
+    final DateTime now = _now;
+    final ({String phase, int remainingSeconds, bool canWeakenNow}) gate =
+        await _evaluateWeakeningGate(now);
+    if (gate.phase == 'locked') {
+      _config!['weakeningUnlockRequestedAtMs'] = now.millisecondsSinceEpoch;
+      await _save();
+    }
+    return _buildStatusSnapshot();
+  });
+
+  Future<Map<String, Object?>> cancelWeakeningUnlock() => _exclusive(() async {
+    await _load();
+    _config!.remove('weakeningUnlockRequestedAtMs');
+    await _save();
+    return _buildStatusSnapshot();
+  });
+
+  Future<Map<String, Object?>> status() => _exclusive(() async {
+    await _load();
+    return _buildStatusSnapshot();
   });
   Future<void> refresh() => _exclusive(() async {
     await _load();
+    if (_loadOverride == null) {
+      await RewardDelayGateService.instance.refreshGateCacheIfStale();
+    }
     await _status();
   });
 
   Future<Map<String, Object?>> _status() async {
     final DateTime now = _now;
     final int used = await _read(now);
-    final int remaining = (_maxSeconds - used).clamp(0, _maxSeconds);
+    final int effectiveDailyMaxSec = _maxSeconds;
+    final int dailyRemaining = (effectiveDailyMaxSec - used).clamp(
+      0,
+      effectiveDailyMaxSec,
+    );
+    final int weeklyMaxSec = _weeklyMaxSeconds;
+    final int effectiveWeeklyMaxSec = weeklyMaxSec;
+    final int weeklyUsed = weeklyMaxSec > 0
+        ? await _readTrailing7Days(now, used)
+        : 0;
+    final int weeklyRemaining = effectiveWeeklyMaxSec > 0
+        ? (effectiveWeeklyMaxSec - weeklyUsed).clamp(0, effectiveWeeklyMaxSec)
+        : dailyRemaining;
+    final bool rewardGateLocked =
+        _loadOverride == null &&
+        RewardDelayGateService.instance.isGameGateLockedSync;
+    final int remaining = rewardGateLocked
+        ? 0
+        : (effectiveWeeklyMaxSec > 0
+              ? (dailyRemaining < weeklyRemaining
+                    ? dailyRemaining
+                    : weeklyRemaining)
+              : dailyRemaining);
     final bool enabled = _config!['enabled'] == true;
-    final bool locked = enabled && used >= _maxSeconds;
+    final bool weeklyExceeded =
+        effectiveWeeklyMaxSec > 0 && weeklyUsed >= effectiveWeeklyMaxSec;
+    final bool locked =
+        (enabled && (used >= effectiveDailyMaxSec || weeklyExceeded)) ||
+        rewardGateLocked;
+    final bool sleepLockActive =
+        _loadOverride == null &&
+        BedtimeSlowdownService.instance.currentStatus.sleepLockActive;
+    final bool gameActivityLocked = locked || sleepLockActive;
+    final bool gameLockEnforced = enabled || rewardGateLocked || sleepLockActive;
+    final String gameLockReason = sleepLockActive
+        ? 'sleep_lock'
+        : rewardGateLocked
+        ? 'reward_delay_gate'
+        : locked
+        ? 'daily_game_limit'
+        : enabled
+        ? 'game_budget_open'
+        : 'disabled';
+    if (_loadOverride == null) {
+      unawaited(
+        _syncCloudGameLock(
+          enforced: gameLockEnforced,
+          locked: gameActivityLocked,
+          reason: gameLockReason,
+        ),
+      );
+    }
+    final int noticeUsed = weeklyExceeded ? weeklyUsed : used;
+    final int noticeMax =
+        weeklyExceeded ? effectiveWeeklyMaxSec : effectiveDailyMaxSec;
     final String today = _day(now);
     final Set<String> before = _lockedTargets;
     _lockDay = today;
@@ -344,13 +505,13 @@ final class GameDailyBudgetService {
       _config!['warnedDay'] = _day(now);
       await _save();
       if (_notifyOverride != null) {
-        await _notifyOverride(remaining, used, _maxSeconds);
+        await _notifyOverride(remaining, noticeUsed, noticeMax);
       } else {
         await Future<void>.sync(
           () => AppBlockUserNoticeService.instance.notifyGameBudgetWarning(
             remainingSeconds: remaining,
-            usedSeconds: used,
-            maxSeconds: _maxSeconds,
+            usedSeconds: noticeUsed,
+            maxSeconds: noticeMax,
           ),
         );
       }
@@ -361,19 +522,27 @@ final class GameDailyBudgetService {
       _config!['exhaustedDay'] = today;
       await _save();
       await AppBlockUserNoticeService.instance.notifyGameBudgetExhausted(
-        usedSeconds: used,
-        maxSeconds: _maxSeconds,
+        usedSeconds: noticeUsed,
+        maxSeconds: noticeMax,
       );
     }
     return <String, Object?>{
       'enabled': enabled,
       'maxMinutes': _config!['maxMinutes'],
+      'weeklyMaxMinutes': _config?['weeklyMaxMinutes'],
       'warningMinutes': _config!['warningMinutes'],
       'targets': _targets,
       'subject': subject,
       'usedSeconds': used,
+      'weeklyUsedSeconds': weeklyUsed,
+      'weeklyMaxSeconds': effectiveWeeklyMaxSec,
+      'weeklyExceeded': weeklyExceeded,
+      'rewardGateLocked': rewardGateLocked,
+      'sleepLockActive': sleepLockActive,
+      'gameLockReason': gameLockReason,
+      'weeklyRemainingSeconds': weeklyRemaining,
       'remainingSeconds': remaining,
-      'maxSeconds': _maxSeconds,
+      'maxSeconds': effectiveDailyMaxSec,
       'warningSeconds': _warningSeconds,
       'warnedToday': _config!['warnedDay'] == today,
       'locked': locked,
@@ -385,9 +554,90 @@ final class GameDailyBudgetService {
     };
   }
 
-  Set<String> get lockedTargets => _lockDay == _day(_now)
-      ? Set<String>.unmodifiable(_lockedTargets)
-      : const <String>{};
+  Future<void> _syncCloudGameLock({
+    required bool enforced,
+    required bool locked,
+    required String reason,
+  }) async {
+    if (!Platform.isWindows) return;
+    final String? blueCloudToken =
+        CloudAccountService.instance.expeditionLinkAccessToken;
+    if (blueCloudToken == null) return;
+    final DateTime now = DateTime.now();
+    final bool stateChanged =
+        _lastCloudGameLockEnforced != enforced ||
+        _lastCloudGameLocked != locked;
+    if (!stateChanged &&
+        _lastCloudGameLockPushAt != null &&
+        now.difference(_lastCloudGameLockPushAt!) < const Duration(seconds: 25)) {
+      return;
+    }
+
+    try {
+      final String localAppData = Platform.environment['LOCALAPPDATA'] ?? '';
+      if (localAppData.isEmpty) return;
+      final File identityFile = File(
+        '$localAppData\\Roblox\\LocalStorage\\appStorage.json',
+      );
+      if (!await identityFile.exists()) return;
+      final Object? decoded = jsonDecode(await identityFile.readAsString());
+      final String? robloxUserId = decoded is Map && decoded['UserId'] != null
+          ? decoded['UserId'].toString().trim()
+          : null;
+      if (robloxUserId == null || !RegExp(r'^[0-9]+$').hasMatch(robloxUserId)) {
+        return;
+      }
+
+      _lastCloudGameLockPushAt = now;
+      _lastCloudGameLockEnforced = enforced;
+      _lastCloudGameLocked = locked;
+      final HttpClient client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 3);
+      try {
+        final HttpClientRequest request = await client.postUrl(
+          Uri.parse(
+            'https://desktop-expedition-sync.rogan2534.workers.dev/api/roblox/game-gate',
+          ),
+        );
+        request.headers.contentType = ContentType.json;
+        request.headers.set('X-BlueCloud-Token', blueCloudToken);
+        request.write(
+          jsonEncode(<String, Object?>{
+            'roblox_user_id': robloxUserId,
+            'game_budget_lock': <String, Object?>{
+              'enforced': enforced,
+              'locked': locked,
+              'reason': reason,
+            },
+          }),
+        );
+        await request.close().timeout(const Duration(seconds: 4));
+      } finally {
+        client.close(force: true);
+      }
+    } catch (_) {
+      // A failed publish leaves the local FocusFence lock authoritative; cloud state ages out.
+    }
+  }
+
+  Set<String> get lockedTargets {
+    final Set<String> base = _lockDay == _day(_now)
+        ? Set<String>.of(_lockedTargets)
+        : <String>{};
+    if ((BedtimeSlowdownService.instance.currentStatus.sleepLockActive ||
+            (_loadOverride == null &&
+                RewardDelayGateService.instance.isGameGateLockedSync)) &&
+        (_config?['enabled'] == true || _targets.isNotEmpty)) {
+      base.addAll(_targets);
+    }
+    return Set<String>.unmodifiable(base);
+  }
+
+  Future<List<String>> configuredTargets() => _exclusive(() async {
+    await _load();
+    return List<String>.unmodifiable(_targets);
+  });
+
   bool isProcessLocked(String executable) =>
       lockedTargets.contains(canonicalExe(executable));
 
@@ -496,3 +746,4 @@ final class GameDailyBudgetService {
     return true;
   });
 }
+

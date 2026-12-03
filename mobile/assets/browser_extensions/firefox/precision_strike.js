@@ -640,15 +640,38 @@
     return null;
   };
 
+  P.cardIsYoutubeBudgetExempt = (allText, state, node) => {
+    const ex = Array.isArray(state.youtubeBudgetExemptions) ? state.youtubeBudgetExemptions : [];
+    if (!ex.length) return false;
+    const t = String(allText || "").normalize("NFKC").toLowerCase();
+    const hrefs = [];
+    try {
+      node?.querySelectorAll?.("a[href]")?.forEach((a) => hrefs.push(String(a.getAttribute("href") || "").toLowerCase()));
+    } catch (_) {}
+    const joinedHref = hrefs.join(" ");
+    for (const item of ex) {
+      if (!item || typeof item !== "object") continue;
+      const kind = String(item.kind || "");
+      const val = String(item.value || "").normalize("NFKC").trim().toLowerCase();
+      if (!val || val.length < 2) continue;
+      if (kind === "titleKeyword" && t.includes(val)) return true;
+      if (kind === "channelHandle" && (joinedHref.includes("/@" + val) || t.includes("@" + val))) return true;
+      if (kind === "channelId" && joinedHref.includes("/channel/" + val)) return true;
+      if (kind === "videoId" && joinedHref.includes("v=" + val)) return true;
+    }
+    return false;
+  };
+
   P.filterYoutube = (state) => {
     if (!/\.youtube\.com$/i.test((location.hostname || "").replace(/\.$/, ""))) return;
-    if (state.hideYoutubeResults === false) return;
+    if (state.hideYoutubeResults === false && state.hideNonExemptYoutube !== true) return;
     const compiled = P.compiledRules(state);
     const urlKeys = compiled.youtube;
     const general = compiled.general;
     const handles = compiled.handles;
     const channelIds = compiled.channelIds;
-    if (!urlKeys.length && !general.length && !handles.length && !channelIds.length) {
+    const hideNonExempt = state.hideNonExemptYoutube === true;
+    if (!hideNonExempt && !urlKeys.length && !general.length && !handles.length && !channelIds.length) {
       return;
     }
     const selectors =
@@ -667,7 +690,9 @@
       node.querySelectorAll("yt-formatted-string,#video-title").forEach((el) => {
         allText += " " + (el.textContent || "");
       });
-      if (P.cardMatchesYoutubeRules(allText, state, node, compiled)) {
+      const ruleHit = P.cardMatchesYoutubeRules(allText, state, node, compiled);
+      const nonExemptHidden = hideNonExempt && !P.cardIsYoutubeBudgetExempt(allText, state, node);
+      if (ruleHit || nonExemptHidden) {
           P.hideNode(node);
         node.setAttribute("data-sixvpn-blocked", "1");
       }
@@ -745,6 +770,7 @@
         blockedDomains: [], keywords: [], keywordRules: [], searchQueries: [],
         blockedYoutubeHandles: [], blockedYoutubeChannelIds: [], blockedYoutubeVideoIds: [],
         precisionContentFilter: false, hideSerp: false, hideYoutubeResults: false,
+        hideNonExemptYoutube: false, youtubeBudgetExemptions: [],
         hideImages: false, hideYtHomeFeed: false, hideImagesOnYoutube: false,
         hideGoogleHomeFeed: false, forceSafeSearch: false, focusLocked: false,
       });
@@ -772,6 +798,12 @@
     if (typeof data.hideSerp === "boolean") state.hideSerp = data.hideSerp;
     if (typeof data.hideYoutubeResults === "boolean") {
       state.hideYoutubeResults = data.hideYoutubeResults;
+    }
+    if (typeof data.hideNonExemptYoutube === "boolean") {
+      state.hideNonExemptYoutube = data.hideNonExemptYoutube;
+    }
+    if (Array.isArray(data.youtubeBudgetExemptions)) {
+      state.youtubeBudgetExemptions = data.youtubeBudgetExemptions;
     }
     if (typeof data.hideYtHomeFeed === "boolean") {
       state.hideYtHomeFeed = data.hideYtHomeFeed;

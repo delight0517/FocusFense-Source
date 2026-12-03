@@ -31,6 +31,7 @@ class _RulesScreenState extends State<RulesScreen> {
   final LockPolicyService _lockPolicy = LockPolicyService.instance;
   final TextEditingController _smartCtrl = TextEditingController();
   final TextEditingController _searchTermCtrl = TextEditingController();
+  final TextEditingController _ruleListSearchCtrl = TextEditingController();
   final TextEditingController _serpHostCtrl = TextEditingController(
     text: 'google.',
   );
@@ -125,6 +126,72 @@ class _RulesScreenState extends State<RulesScreen> {
     );
   }
 
+  Future<void> _reserveKeywordReplacement({
+    required String id,
+    required String oldPattern,
+  }) async {
+    final TextEditingController controller =
+        TextEditingController(text: oldPattern);
+    final String? replacement = await showDialog<String>(
+      context: context,
+      builder: (BuildContext dialogContext) => AlertDialog(
+        title: const Text('FF 와일드카드 수정 예약'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 2048,
+          decoration: const InputDecoration(
+            labelText: '새 패턴',
+            helperText: '기존 규칙은 3시간 동안 유지됩니다.',
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('취소'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext)
+                .pop(controller.text.trim()),
+            child: const Text('3시간 뒤 수정 예약'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (replacement == null || replacement.isEmpty) return;
+    try {
+      final ScheduledRuleRemoval pending =
+          await DelayedRuleRemovalService.instance
+              .scheduleKeywordReplacement(
+        ruleId: id,
+        oldPattern: oldPattern,
+        newPattern: replacement,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '“$oldPattern” → “$replacement” 수정 예약됨 · '
+            '${pending.dueAt.toLocal()} 적용 예정 · FF 잠금 중이면 해제 후 적용',
+          ),
+          action: SnackBarAction(
+            label: '취소',
+            onPressed: () => DelayedRuleRemovalService.instance.cancelRemoval(
+              ruleKind: ScheduledRuleKind.keyword,
+              ruleId: id,
+            ),
+          ),
+        ),
+      );
+    } on FormatException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('예약하지 못했습니다: ${error.message}')),
+      );
+    }
+  }
+
   Future<void> _toggleScheduledRemoval({
     required ScheduledRuleKind ruleKind,
     required String id,
@@ -137,20 +204,20 @@ class _RulesScreenState extends State<RulesScreen> {
     if (pending != null) {
       await service.cancelRemoval(ruleKind: ruleKind, ruleId: id);
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('“$label” 제거 예약을 취소했습니다.')));
+      final String verb = pending.isReplacement ? '수정' : '제거';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('“$label” $verb 예약을 취소했습니다.')),
+      );
       return;
     }
-    if (_locked) {
-      _showLockedSnack();
-      return;
-    }
+    // Reserving a future removal is allowed during a lock. The removal
+    // service rechecks the lock at the due time and keeps retrying until the
+    // rule can be safely removed.
     await service.scheduleRemoval(ruleKind: ruleKind, ruleId: id, label: label);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('“$label” 차단을 3시간 뒤 제거하도록 예약했습니다.'),
+        content: Text('“$label” 제거를 3시간 뒤 예약했습니다. 예약 시각에 FF 잠금 중이면 잠금 해제 후 적용됩니다.'),
         action: SnackBarAction(
           label: '취소',
           onPressed: () =>
@@ -166,6 +233,7 @@ class _RulesScreenState extends State<RulesScreen> {
     _smartCtrl.removeListener(_onSmartQueryChanged);
     _smartCtrl.dispose();
     _searchTermCtrl.dispose();
+    _ruleListSearchCtrl.dispose();
     _serpHostCtrl.dispose();
     _serpPathCtrl.dispose();
     _serpSelectorsCtrl.dispose();
@@ -352,8 +420,41 @@ class _RulesScreenState extends State<RulesScreen> {
     );
   }
 
+  /// Makes fullwidth Latin letters, digits, punctuation and ideographic
+  /// spaces searchable as their ordinary keyboard equivalents.
+  String _normalizeRuleSearchText(String value) {
+    final StringBuffer normalized = StringBuffer();
+    for (final int rune in value.runes) {
+      if (rune >= 0xFF01 && rune <= 0xFF5E) {
+        normalized.writeCharCode(rune - 0xFEE0);
+      } else if (rune == 0x3000) {
+        normalized.write(' ');
+      } else {
+        normalized.writeCharCode(rune);
+      }
+    }
+    return normalized.toString().trim().toLowerCase();
+  }
+
+  bool _matchesRuleQuery(Map<String, Object?> row, String query) {
+    if (query.isEmpty) return true;
+    return <String>['pattern', 'host', 'id', 'source', 'match_type'].any(
+      (String key) {
+        final String? value = row[key]?.toString();
+        return value != null && _normalizeRuleSearchText(value).contains(query);
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final String ruleQuery = _normalizeRuleSearchText(_ruleListSearchCtrl.text);
+    final List<Map<String, Object?>> visibleKeywords = _keywords
+        .where((Map<String, Object?> row) => _matchesRuleQuery(row, ruleQuery))
+        .toList();
+    final List<Map<String, Object?>> visibleDomains = _domains
+        .where((Map<String, Object?> row) => _matchesRuleQuery(row, ruleQuery))
+        .toList();
     return SafeArea(
       child: RefreshIndicator(
         onRefresh: _reload,
@@ -526,8 +627,53 @@ class _RulesScreenState extends State<RulesScreen> {
                       ).textTheme.bodySmall?.copyWith(color: AppColors.muted),
                     ),
                   ),
-                ..._keywords.map(_keywordTile),
-                ..._domains.map(_domainTile),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: TextField(
+                    controller: _ruleListSearchCtrl,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      hintText: '규칙 검색 (예: pinterest, 도메인, wildcard)',
+                      prefixIcon: const Icon(Icons.search),
+                      suffixIcon: _ruleListSearchCtrl.text.isEmpty
+                          ? null
+                          : IconButton(
+                              tooltip: '검색 지우기',
+                              icon: const Icon(Icons.clear),
+                              onPressed: () {
+                                _ruleListSearchCtrl.clear();
+                                setState(() {});
+                              },
+                            ),
+                    ),
+                    autocorrect: false,
+                  ),
+                ),
+                if (ruleQuery.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      '검색 결과 ${visibleKeywords.length + visibleDomains.length}개 / '
+                      '${_keywords.length + _domains.length}개 · 키워드와 도메인, 저장된 규칙 ID에서 찾습니다.',
+                      style: Theme.of(
+                        context,
+                      ).textTheme.bodySmall?.copyWith(color: AppColors.muted),
+                    ),
+                  ),
+                if (visibleKeywords.isEmpty && visibleDomains.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Text(
+                      ruleQuery.isEmpty
+                          ? '등록된 규칙이 없습니다. 위 통합 입력으로 규칙을 추가하세요.'
+                          : '“${_ruleListSearchCtrl.text.trim()}”와 일치하는 키워드·도메인 규칙이 없습니다. 이 결과만으로 3F 검색이 막힌 원인이라고 단정할 수는 없습니다.',
+                      style: Theme.of(
+                        context,
+                      ).textTheme.bodySmall?.copyWith(color: AppColors.muted),
+                    ),
+                  ),
+                ...visibleKeywords.map(_keywordTile),
+                ...visibleDomains.map(_domainTile),
               ],
             ),
             const Divider(height: 36),
@@ -634,7 +780,11 @@ class _RulesScreenState extends State<RulesScreen> {
     'exact',
     'starts_with',
   };
-  static const Set<String> _kKeywordActions = <String>{'redact', 'remove', 'block_page'};
+  static const Set<String> _kKeywordActions = <String>{
+    'redact',
+    'remove',
+    'block_page',
+  };
 
   String _keywordMatch(String raw) =>
       _kMatchTypes.contains(raw) ? raw : 'contains';
@@ -645,7 +795,9 @@ class _RulesScreenState extends State<RulesScreen> {
   Widget _keywordTile(Map<String, Object?> row) {
     final String id = row['id']! as String;
     final String pattern = row['pattern']! as String;
-    final bool removalScheduled = _pendingRemovals.containsKey('keyword:$id');
+    final ScheduledRuleRemoval? pending =
+        _pendingRemovals['keyword:$id'];
+    final bool removalScheduled = pending != null;
     final bool en = (row['enabled'] as int) == 1;
     final String match = _keywordMatch(row['match_type']! as String);
     final String action = _keywordAction(row['action']! as String);
@@ -675,18 +827,39 @@ class _RulesScreenState extends State<RulesScreen> {
                   ),
                 ),
                 IconButton(
+                  tooltip: pending?.isReplacement == true
+                      ? '수정 예약 취소'
+                      : 'FF 규칙 수정 예약',
+                  onPressed: pending?.isReplacement == true
+                      ? () => _toggleScheduledRemoval(
+                            ruleKind: ScheduledRuleKind.keyword,
+                            id: id,
+                            label: pattern,
+                          )
+                      : () => _reserveKeywordReplacement(
+                            id: id,
+                            oldPattern: pattern,
+                          ),
+                  icon: Icon(
+                    pending?.isReplacement == true
+                        ? Icons.undo
+                        : Icons.edit_calendar,
+                    color: pending?.isReplacement == true
+                        ? Colors.orange.shade800
+                        : AppColors.muted,
+                  ),
+                ),
+                IconButton(
                   tooltip: removalScheduled
-                      ? '제거 예약 취소'
-                      : _locked
-                      ? '잠금 중'
-                      : '3시간 뒤 제거 예약',
-                  onPressed: _locked && !removalScheduled
-                      ? _showLockedSnack
-                      : () => _toggleScheduledRemoval(
-                          ruleKind: ScheduledRuleKind.keyword,
-                          id: id,
-                          label: pattern,
-                        ),
+                      ? (pending.isReplacement
+                          ? '수정 예약 취소'
+                          : '제거 예약 취소')
+                      : '3시간 뒤 제거 예약 (잠금 중에도 예약 가능)',
+                  onPressed: () => _toggleScheduledRemoval(
+                    ruleKind: ScheduledRuleKind.keyword,
+                    id: id,
+                    label: pattern,
+                  ),
                   icon: Icon(
                     removalScheduled ? Icons.undo : Icons.schedule,
                     color: removalScheduled
@@ -696,12 +869,17 @@ class _RulesScreenState extends State<RulesScreen> {
                 ),
               ],
             ),
-            if (removalScheduled)
-              const Padding(
-                padding: EdgeInsets.only(left: 8, bottom: 6),
+            if (pending != null)
+              Padding(
+                padding: const EdgeInsets.only(left: 8, bottom: 6),
                 child: Text(
-                  '제거 예약됨 · 차단은 예약 시각까지 유지',
-                  style: TextStyle(color: Colors.deepOrange, fontSize: 12),
+                  pending.isReplacement
+                      ? '수정 예약됨 · “$pattern” → “${pending.replacementPattern}” · 기존 규칙은 예약 시각까지 유지 · FF 잠금 중이면 해제 후 적용'
+                      : '제거 예약됨 · 예약 시각까지 차단 유지 · FF 잠금 중이면 잠금 해제 후 제거',
+                  style: const TextStyle(
+                    color: Colors.deepOrange,
+                    fontSize: 12,
+                  ),
                 ),
               ),
             Row(
@@ -771,7 +949,10 @@ class _RulesScreenState extends State<RulesScreen> {
                         value: action,
                         items: const <DropdownMenuItem<String>>[
                           DropdownMenuItem(value: 'redact', child: Text('가리기')),
-                          DropdownMenuItem(value: 'block_page', child: Text('페이지 차단')),
+                          DropdownMenuItem(
+                            value: 'block_page',
+                            child: Text('페이지 차단'),
+                          ),
                           DropdownMenuItem(
                             value: 'remove',
                             child: Text('노드 제거'),
@@ -825,7 +1006,7 @@ class _RulesScreenState extends State<RulesScreen> {
                     ),
                     subtitle: Text(
                       removalScheduled
-                          ? '제거 예약됨 · 차단은 예약 시각까지 유지'
+                          ? '제거 예약됨 · 예약 시각까지 차단 유지 · FF 잠금 중이면 잠금 해제 후 제거'
                           : '출처: ${row['source']}',
                       style: const TextStyle(
                         color: AppColors.muted,
@@ -837,12 +1018,8 @@ class _RulesScreenState extends State<RulesScreen> {
                 IconButton(
                   tooltip: removalScheduled
                       ? '제거 예약 취소'
-                      : _locked
-                      ? '잠금 중'
-                      : '3시간 뒤 제거 예약',
-                  onPressed: _locked && !removalScheduled
-                      ? _showLockedSnack
-                      : () => _toggleScheduledRemoval(
+                      : '3시간 뒤 제거 예약 (잠금 중에도 예약 가능)',
+                  onPressed: () => _toggleScheduledRemoval(
                           ruleKind: ScheduledRuleKind.domain,
                           id: id,
                           label: host,
@@ -1099,3 +1276,4 @@ class _ScopeBadgeBanner extends StatelessWidget {
     );
   }
 }
+

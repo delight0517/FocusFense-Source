@@ -12,6 +12,7 @@ import 'chat_schedule_intent_parser.dart';
 import 'local_database.dart';
 import 'schedule_rule_validation.dart';
 import 'usage_quota_enforcer_service.dart';
+import 'windows_game_app_aliases.dart';
 import 'youtube_budget_exemption_store.dart';
 
 /// Reply values for the "modify existing vs create separate" chat question —
@@ -50,11 +51,13 @@ final class ChatScheduleApplyService {
     String? resolution,
     String? forceScheduleId,
     String? parserMessage,
+    List<ChatResolvedAppTarget> resolvedApps = const <ChatResolvedAppTarget>[],
   }) async {
     final ChatScheduleIntent intent = _parser.parse(
       ChatScheduleIntentParser.isYoutubeBudgetExemptionRequest(message)
           ? message
           : parserMessage ?? message,
+      resolvedApps: resolvedApps,
     );
     if (intent.youtubeBudgetExemption) {
       return _previewYoutubeBudgetExemption(intent);
@@ -171,6 +174,7 @@ final class ChatScheduleApplyService {
     String? resolution,
     String? forceScheduleId,
     String? parserMessage,
+    List<ChatResolvedAppTarget> resolvedApps = const <ChatResolvedAppTarget>[],
     bool debugOverride = false,
   }) async {
     final ChatSchedulePreview p = await preview(
@@ -178,6 +182,7 @@ final class ChatScheduleApplyService {
       resolution: resolution,
       forceScheduleId: forceScheduleId,
       parserMessage: parserMessage,
+      resolvedApps: resolvedApps,
     );
     if (p.intent.youtubeBudgetExemption) {
       final entries = p.youtubeBudgetExemptionEntries;
@@ -452,20 +457,27 @@ final class ChatScheduleApplyService {
       // via the dense _intervalSlotPieces() slots inserted above (the
       // existing schedule-slot enforcement already respects these), so no
       // new usage-tracking/enforcement plumbing is needed. Just make sure
-      // the target app is actually blocked on this schedule.
-      if (intent.appNameHints.contains('kakaotalk')) {
-        const _AppTarget kakao = _AppTarget(
-          displayName: '카카오톡',
-          bundleId: 'win|kakaotalk.exe|',
-          key: 'win|kakaotalk.exe|',
-        );
-        if (!existingApps.contains(kakao.key)) {
+      // the target app(s) are actually blocked on this schedule.
+      final List<_AppTarget> intervalApps = _targetsFor(intent).apps.isNotEmpty
+          ? _targetsFor(intent).apps
+          : intent.appNameHints.contains('kakaotalk')
+          ? const <_AppTarget>[
+              _AppTarget(
+                displayName: '카카오톡',
+                bundleId: 'win|kakaotalk.exe|',
+                key: 'win|kakaotalk.exe|',
+              ),
+            ]
+          : const <_AppTarget>[];
+      for (final _AppTarget targetApp in intervalApps) {
+        if (!existingApps.contains(targetApp.key)) {
           await _db.insertBlockedApp(
             id: _newId('chat_app'),
-            name: kakao.displayName,
+            name: targetApp.displayName,
             scheduleId: p.scheduleId,
-            bundleId: kakao.bundleId,
+            bundleId: targetApp.bundleId,
           );
+          existingApps.add(targetApp.key);
           appsAdded++;
         }
       }
@@ -1029,6 +1041,28 @@ final class ChatScheduleApplyService {
         break;
       case null:
         break;
+    }
+    if (intent.resolvedAppTargets.isNotEmpty) {
+      final Set<String> seenKeys = apps.map((_AppTarget a) => a.key).toSet();
+      final List<BlockApp> expanded = WindowsGameAppAliases.expandForStorage(
+        intent.resolvedAppTargets.map(
+          (ChatResolvedAppTarget a) => BlockApp(
+            exeName: BlockApp.normalizeExeName(a.exeName),
+            displayName: a.displayName,
+            chromeAppId: a.chromeAppId,
+          ),
+        ),
+      );
+      for (final BlockApp app in expanded) {
+        final _AppTarget candidate = _AppTarget.browser(
+          app.displayName,
+          app.exeName,
+          app.chromeAppId,
+        );
+        if (seenKeys.add(candidate.key)) {
+          apps.add(candidate);
+        }
+      }
     }
     return _Targets(
       domains:

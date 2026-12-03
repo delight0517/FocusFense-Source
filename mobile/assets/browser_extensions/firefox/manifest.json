@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FocusFense — 이미지·검색 보조",
-  "version": "1.0.24",
+  "version": "1.0.25",
   "description": "이미지 숨김 + Google/YouTube 검색 결과 정밀 필터 (FocusFense 앱·스케줄 연동).",
   "browser_specific_settings": {
     "gecko": {

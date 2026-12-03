@@ -207,6 +207,10 @@ final class AppBlockUserNoticeService {
             .toList(),
         'endsAt': context.endsAt?.toIso8601String(),
         'schedules': context.scheduleLabels,
+        'conditionTitle': context.conditionTitle,
+        'conditionSummary': context.conditionSummary,
+        'scheduleWindow': context.scheduleWindow,
+        'releaseText': context.releaseText,
       },
     );
 
@@ -224,6 +228,13 @@ final class AppBlockUserNoticeService {
           'source': context.source.name,
           'schedules': context.scheduleLabels,
           'endsAt': context.endsAt?.toIso8601String(),
+          'ruleName': context.conditionTitle ?? (context.scheduleLabels.isEmpty ? '차단 규칙' : context.scheduleLabels.join(' · ')),
+          'conditionSummary': context.conditionSummary ?? copy.detail,
+          'activeWindow': context.scheduleWindow ?? '',
+          'releaseText': context.releaseText ?? '',
+          'releaseAt': context.endsAt?.toIso8601String(),
+          'targetLabel': appDisplayName,
+          'nextStep': '안내를 클릭하면 현재 차단 상태와 규칙을 자세히 확인할 수 있습니다.',
           'tags': context.tags.map((AppBlockTag tag) => tag.labelKo).toList(),
         },
       ),
@@ -301,6 +312,7 @@ final class AppBlockUserNoticeService {
     required String browserOrAppDisplayName,
     required String reasonKo,
     String? debounceKey,
+    AppBlockContext? context,
   }) {
     final String key =
         debounceKey ?? 'killed_${browserOrAppDisplayName}_${reasonKo.hashCode}';
@@ -329,6 +341,10 @@ final class AppBlockUserNoticeService {
       data: <String, Object?>{
         'target': browserOrAppDisplayName,
         'reason': reasonKo,
+        'conditionTitle': context?.conditionTitle,
+        'conditionSummary': context?.conditionSummary,
+        'scheduleWindow': context?.scheduleWindow,
+        'releaseText': context?.releaseText,
       },
     );
 
@@ -347,13 +363,25 @@ final class AppBlockUserNoticeService {
     }
     Future<void>.microtask(
       () => _windowsBalloon(
-        title: '$browserOrAppDisplayName 종료됨',
-        body: reasonKo,
+        title: '$browserOrAppDisplayName 실행이 차단됐어요',
+        body: context?.conditionSummary?.trim().isNotEmpty == true
+            ? context!.conditionSummary!.trim()
+            : reasonKo,
         blockingNotice: true,
         detail: <String, Object?>{
           'kind': 'browserKilled',
           'target': browserOrAppDisplayName,
           'reason': reasonKo,
+          'ruleName': context?.conditionTitle ??
+              (context?.scheduleLabels.isNotEmpty == true
+                  ? context!.scheduleLabels.join(' · ')
+                  : '차단 규칙'),
+          'conditionSummary': context?.conditionSummary ?? reasonKo,
+          'activeWindow': context?.scheduleWindow ?? '',
+          'releaseText': context?.releaseText ?? '',
+          'releaseAt': context?.endsAt?.toIso8601String(),
+          'targetLabel': browserOrAppDisplayName,
+          'nextStep': '안내를 클릭하면 현재 차단 상태와 규칙을 자세히 확인할 수 있습니다.',
           'tags': <String>[
             AppBlockTag.osGuard.labelKo,
             AppBlockTag.schedule.labelKo,
@@ -610,75 +638,93 @@ public class FocusFensePassiveToast : System.Windows.Forms.Form {
   }
 }
 '@ -ReferencedAssemblies System.Windows.Forms
-$title='Focus Fense'; $body=''; $detail=$null; $blockingNotice=$false
+$title='Focus Fense 안내'; $body=''; $detail=$null; $blockingNotice=$false
 try {
   if ($Payload -and (Test-Path -LiteralPath $Payload)) {
     $j = Get-Content -LiteralPath $Payload -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($j.title) { $title = [string]$j.title }
-    if ($j.body)  { $body  = [string]$j.body }
+    if ($j.body) { $body = [string]$j.body }
     if ($j.PSObject.Properties.Name -contains 'detail') { $detail = $j.detail }
     if ($j.PSObject.Properties.Name -contains 'blockingNotice') { $blockingNotice = [bool]$j.blockingNotice }
     Remove-Item -LiteralPath $Payload -Force -ErrorAction SilentlyContinue
   }
 } catch {}
-# When the user CLICKS the card (not the auto-dismiss timer), drop a signal
-# file the running app watches for. The app then brings itself to the front and
-# opens the "지금 무엇이 차단 중" dialog with these exact details. Timer-close
-# must never write this file, or the popup would appear without a user click.
+$target=''; $rule=''; $why=$body; $period=''; $release=''
+if ($detail) {
+  if ($detail.targetLabel) { $target=[string]$detail.targetLabel }
+  elseif ($detail.target) { $target=[string]$detail.target }
+  if ($detail.ruleName) { $rule=[string]$detail.ruleName }
+  if ($detail.conditionSummary) { $why=[string]$detail.conditionSummary }
+  $periodParts=@()
+  if ($detail.activeWindow) { $periodParts += '적용 시간: ' + [string]$detail.activeWindow }
+  if ($detail.releaseText) { $periodParts += [string]$detail.releaseText }
+  elseif ($detail.releaseAt) {
+    try {
+      $releaseAt=([DateTime]::Parse([string]$detail.releaseAt)).ToLocalTime()
+      $periodParts += '해제 예정: ' + $releaseAt.ToString('HH:mm')
+    } catch {}
+  }
+  $period=$periodParts -join '  ·  '
+}
+if ([string]::IsNullOrWhiteSpace($rule)) { $rule='알림 내용' }
+if ([string]::IsNullOrWhiteSpace($why)) { $why='Focus Fense가 보호 상태를 확인했습니다.' }
 $emitClickSignal = {
   try {
     $sigDir = Join-Path $env:LOCALAPPDATA 'SixVPNBlocker'
     if (-not (Test-Path -LiteralPath $sigDir)) { New-Item -ItemType Directory -Path $sigDir -Force | Out-Null }
     $sig = New-Object psobject
-    $sig | Add-Member NoteProperty title  $title
-    $sig | Add-Member NoteProperty body   $body
+    $sig | Add-Member NoteProperty title $title
+    $sig | Add-Member NoteProperty body $body
     $sig | Add-Member NoteProperty detail $detail
     $sig | Add-Member NoteProperty clickedAt ((Get-Date).ToString('o'))
     $json = $sig | ConvertTo-Json -Depth 8 -Compress
-    $sigPath = Join-Path $sigDir 'toast_click.signal.json'
-    [System.IO.File]::WriteAllText($sigPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $sigDir 'toast_click.signal.json'), $json, (New-Object System.Text.UTF8Encoding($false)))
   } catch {}
 }
-$accent=[System.Drawing.Color]::FromArgb(56,209,159)
-$bg=[System.Drawing.Color]::FromArgb(26,27,32)
-$sub=[System.Drawing.Color]::FromArgb(178,180,190)
+$bg=[System.Drawing.Color]::FromArgb(31,33,38)
+$panel=[System.Drawing.Color]::FromArgb(39,42,48)
+$accent=[System.Drawing.Color]::FromArgb(58,210,168)
+$warm=[System.Drawing.Color]::FromArgb(245,190,105)
+$text=[System.Drawing.Color]::FromArgb(246,245,241)
+$sub=[System.Drawing.Color]::FromArgb(192,196,204)
+$muted=[System.Drawing.Color]::FromArgb(151,157,168)
 $f=New-Object FocusFensePassiveToast
 $f.FormBorderStyle='None'; $f.StartPosition='Manual'; $f.TopMost=$true; $f.ShowInTaskbar=$false
-$f.Width=420; $f.Height=144; $f.BackColor=$bg
+$f.Width=560; $f.Height=278; $f.BackColor=$bg; $f.Padding=New-Object System.Windows.Forms.Padding(0)
 $wa=[System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea
-$f.Left=$wa.Right-$f.Width-20; $f.Top=$wa.Bottom-$f.Height-20
-$r=14
+$f.Left=$wa.Right-$f.Width-22; $f.Top=$wa.Bottom-$f.Height-22
+$r=16
 $gp=New-Object System.Drawing.Drawing2D.GraphicsPath
-$gp.AddArc(0,0,$r,$r,180,90)
-$gp.AddArc($f.Width-$r-1,0,$r,$r,270,90)
-$gp.AddArc($f.Width-$r-1,$f.Height-$r-1,$r,$r,0,90)
-$gp.AddArc(0,$f.Height-$r-1,$r,$r,90,90)
-$gp.CloseAllFigures()
-$f.Region=New-Object System.Drawing.Region($gp)
-$f.Add_Paint({ param($s,$e) $e.Graphics.SmoothingMode='AntiAlias'; $e.Graphics.FillRectangle((New-Object System.Drawing.SolidBrush($accent)),0,0,5,$f.Height) })
-$brand=New-Object System.Windows.Forms.Label
-$brand.Text=[char]9679 + ' FOCUS FENSE'; $brand.ForeColor=$accent; $brand.BackColor=$bg
-$brand.Font=New-Object System.Drawing.Font('Segoe UI',8,[System.Drawing.FontStyle]::Bold)
-$brand.AutoSize=$true; $brand.Left=22; $brand.Top=14
-$lt=New-Object System.Windows.Forms.Label
-$lt.Text=$title; $lt.ForeColor=[System.Drawing.Color]::White; $lt.BackColor=$bg
-$lt.Font=New-Object System.Drawing.Font('Segoe UI Semibold',12,[System.Drawing.FontStyle]::Bold)
-$lt.AutoSize=$false; $lt.Left=22; $lt.Top=36; $lt.Width=360; $lt.Height=24
-$lb=New-Object System.Windows.Forms.Label
-$lb.Text=$body; $lb.ForeColor=$sub; $lb.BackColor=$bg
-$lb.Font=New-Object System.Drawing.Font('Segoe UI',9.5)
-$lb.AutoSize=$false; $lb.Left=22; $lb.Top=63; $lb.Width=382; $lb.Height=68
-$f.Controls.Add($brand); $f.Controls.Add($lt); $f.Controls.Add($lb)
+$gp.AddArc(0,0,$r,$r,180,90); $gp.AddArc($f.Width-$r-1,0,$r,$r,270,90)
+$gp.AddArc($f.Width-$r-1,$f.Height-$r-1,$r,$r,0,90); $gp.AddArc(0,$f.Height-$r-1,$r,$r,90,90)
+$gp.CloseAllFigures(); $f.Region=New-Object System.Drawing.Region($gp)
+$f.Add_Paint({ param($s,$e)
+  $e.Graphics.SmoothingMode='AntiAlias'
+  $e.Graphics.FillRectangle((New-Object System.Drawing.SolidBrush($accent)),0,0,6,$f.Height)
+  $e.Graphics.FillRectangle((New-Object System.Drawing.SolidBrush($panel)),20,91,520,1)
+})
+function Add-ToastLabel([string]$value,[int]$left,[int]$top,[int]$width,[int]$height,[float]$size,[System.Drawing.FontStyle]$style,[System.Drawing.Color]$color) {
+  $label=New-Object System.Windows.Forms.Label
+  $label.Text=$value; $label.ForeColor=$color; $label.BackColor=$bg
+  $label.Font=New-Object System.Drawing.Font('Segoe UI',$size,$style)
+  $label.Left=$left; $label.Top=$top; $label.Width=$width; $label.Height=$height
+  $label.TextAlign='MiddleLeft'; $label.UseMnemonic=$false
+  $f.Controls.Add($label); return $label
+}
+$brand=Add-ToastLabel ('●  FOCUS FENSE  /  보호 안내') 24 10 510 20 9 ([System.Drawing.FontStyle]::Bold) $accent
+$lt=Add-ToastLabel $title 24 35 510 31 15 ([System.Drawing.FontStyle]::Bold) $text
+$targetLine=if ($target) { $target } else { '현재 보호 상태 안내' }
+$tg=Add-ToastLabel $targetLine 25 67 510 19 9.5 ([System.Drawing.FontStyle]::Regular) $sub
+$ruleCaption=Add-ToastLabel '적용된 규칙' 25 101 500 18 9 ([System.Drawing.FontStyle]::Bold) $accent
+$ruleText=Add-ToastLabel $rule 25 119 510 24 10.5 ([System.Drawing.FontStyle]::Bold) $text
+$whyCaption=Add-ToastLabel '차단된 이유' 25 148 500 18 9 ([System.Drawing.FontStyle]::Bold) $warm
+$whyText=Add-ToastLabel $why 25 166 510 43 9.5 ([System.Drawing.FontStyle]::Regular) $text
+$periodText=if ($period) { $period } else { '적용 중인 규칙을 확인하려면 아래 안내를 눌러 주세요.' }
+$timeLabel=Add-ToastLabel $periodText 25 213 510 24 9 ([System.Drawing.FontStyle]::Regular) $sub
+$cta=Add-ToastLabel '자세한 차단 현황을 보려면 이 안내를 클릭하세요.' 25 244 510 18 8.5 ([System.Drawing.FontStyle]::Regular) $muted
 $close={ & $emitClickSignal; try { $f.Close() } catch {} }
-$f.Add_Click($close); $brand.Add_Click($close); $lt.Add_Click($close); $lb.Add_Click($close)
-$t=New-Object System.Windows.Forms.Timer; $t.Interval=if ($blockingNotice) { 12000 } else { 8000 }; $t.Add_Tick({ $f.Close() }); $t.Start()
-# 2026-07-06 fix: do NOT touch $f.Opacity. Setting Opacity<1 forces WinForms
-# into WS_EX_LAYERED (UpdateLayeredWindow) rendering, and the very first
-# composited frame — before the dark BackColor + labels have painted into the
-# layered bitmap — showed as a plain white rounded square. That flash was the
-# "흰색 네모" the user saw on every single browser-close toast. No Opacity =
-# no layered window = normal GDI paint via the Region (SetWindowRgn) only,
-# which was never the buggy part.
+$f.Add_Click($close); foreach($c in $f.Controls){ $c.Add_Click($close) }
+$t=New-Object System.Windows.Forms.Timer; $t.Interval=if ($blockingNotice) { 18000 } else { 12000 }; $t.Add_Tick({ $f.Close() }); $t.Start()
 [System.Media.SystemSounds]::Asterisk.Play()
 [System.Windows.Forms.Application]::Run($f)
 ''';

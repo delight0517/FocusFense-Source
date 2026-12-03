@@ -12,6 +12,7 @@ import '../screens/browser_protection_center_screen.dart';
 import '../services/schedule_change_bus.dart';
 import '../widgets/app_shell.dart';
 import '../widgets/chat_schedule_panel.dart';
+import '../pomodoro_app/pomodoro_bootstrap.dart';
 
 /// Root navigator for dialogs from non-widget code (e.g. tray quit flow).
 final GlobalKey<NavigatorState> appRootNavigatorKey = GlobalKey<NavigatorState>(
@@ -21,7 +22,7 @@ final GlobalKey<NavigatorState> appRootNavigatorKey = GlobalKey<NavigatorState>(
 /// Branch navigators — re-tapping a tab pops pushed routes (e.g. schedule edit).
 final List<GlobalKey<NavigatorState>> shellBranchNavigatorKeys =
     List<GlobalKey<NavigatorState>>.generate(
-      4,
+      5,
       (_) => GlobalKey<NavigatorState>(),
     );
 
@@ -139,6 +140,17 @@ GoRouter createAppRouter() {
                     ),
                   ),
                 ],
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            navigatorKey: shellBranchNavigatorKeys[4],
+            routes: <RouteBase>[
+              GoRoute(
+                path: '/pomodoro',
+                name: 'pomodoro',
+                pageBuilder: (context, state) =>
+                    const NoTransitionPage<void>(child: PomodoroEmbeddedTab()),
               ),
             ],
           ),

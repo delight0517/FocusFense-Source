@@ -1,0 +1,31 @@
+# Machine-local agent notes, recovery & scratch
+AGENTS.md
+/task-notes/
+/work/
+/recovery/
+RECOVERY_STATUS.json
+
+# Build, installer, and accidental scratch files
+/mobile/=
+/mobile/installer_output/
+/mobile/steam_release/
+**/build/
+**/.dart_tool/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+*.exe
+*.dll
+*.pdb
+*.log
+*.bak-*
+
+# Secrets & signing material
+.env
+.env.*
+**/.env
+**/.env.*
+*.jks
+*.keystore
+key.properties
+google-services.json
+GoogleService-Info.plist
