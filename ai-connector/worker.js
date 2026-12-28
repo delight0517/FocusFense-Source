@@ -60,13 +60,14 @@ async function execute(db,owner,name,a){
     return {task:a.task,segments,totalMinutes:a.minutes};
   }
   if(name==='start_focus_session'){
+    if(!a.task.trim())throw Error('할 일이 필요합니다.');
     const id=crypto.randomUUID(),at=now();
-    try{await db.prepare("INSERT INTO focus_sessions(id,owner,task,target_minutes,started_at,status) VALUES(?,?,?,?,?,'active')").bind(id,owner,a.task,a.minutes,at).run()}
+    try{await db.prepare("INSERT INTO focus_sessions(id,owner,task,target_minutes,started_at,status) VALUES(?,?,?,?,?,'active')").bind(id,owner,a.task.trim(),a.minutes,at).run()}
     catch{throw Error('진행 중인 세션이 있거나 저장에 실패했습니다. 상태를 확인하세요.')}
-    return {id,task:a.task,targetMinutes:a.minutes,startedAt:at,status:'active'};
+    return {id,task:a.task.trim(),targetMinutes:a.minutes,startedAt:at,status:'active'};
   }
   if(name==='get_focus_status'){
-    const row=await db.prepare("SELECT * FROM focus_sessions WHERE owner=? AND status='active'").bind(owner).first();
+    const row=await db.prepare("SELECT id,task,target_minutes,started_at,ended_at,status FROM focus_sessions WHERE owner=? AND status='active'").bind(owner).first();
     if(!row)return {active:null};
     const elapsed=Math.max(0,Math.floor((Date.now()-Date.parse(row.started_at))/1000));
     return {active:row,remainingSeconds:Math.max(0,row.target_minutes*60-elapsed),elapsedSeconds:elapsed};
