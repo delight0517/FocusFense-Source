@@ -1,0 +1,1 @@
+{"name":"focusfense-ai-connector","main":"worker.js","compatibility_date":"2026-12-01","vars":{"PUBLIC_ORIGIN":"https://YOUR-WORKER.example","OAUTH_ISSUER":"https://YOUR-ISSUER.example","OAUTH_AUDIENCE":"YOUR-AUDIENCE","OAUTH_JWKS_URL":"https://YOUR-ISSUER.example/jwks"},"d1_databases":[{"binding":"DB","database_name":"YOUR_DATABASE","database_id":"YOUR_DATABASE_ID"}]}
