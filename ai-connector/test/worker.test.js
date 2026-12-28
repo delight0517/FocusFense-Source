@@ -37,6 +37,7 @@ test('MCP sessions, scopes, isolation and Gemini declarations',async()=>{
     assert.ok(started.id);
     assert.equal((await call(alice,'start_focus_session',{task:'다른 일',minutes:25})).isError,true);
     assert.equal((await call(bob,'get_focus_status')).structuredContent.active,null);
+    assert.ok(!('owner' in (await call(alice,'get_focus_status')).structuredContent.active));
     assert.equal((await call(alice,'finish_focus_session',{id:started.id,status:'completed'})).structuredContent.status,'completed');
     assert.equal((await call(alice,'focus_summary')).structuredContent.completed,1);
     await call(alice,'save_focus_preset',{name:'기본',work:25,rest:5});
