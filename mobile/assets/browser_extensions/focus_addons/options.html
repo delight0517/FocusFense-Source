@@ -1,0 +1,11 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>집중 도우미 설정</title>
+<style>body{font:15px/1.6 system-ui;max-width:620px;margin:24px auto;padding:0 16px}label{display:block;margin:4px 0}h3{margin:20px 0 6px}input[type=number]{width:70px}textarea{width:100%;height:60px}</style></head><body>
+<h2>집중 도우미</h2><p>켠 것만 작동합니다. 바꾼 뒤 YouTube·Instagram 탭을 새로고침하세요. 적은 글은 이 브라우저에만 저장됩니다.</p>
+<div id="list"></div>
+<h3>내 설정</h3>
+<label>일어나는 시각 <input id="wake" type="number" min="0" max="23">시</label>
+<label>위험 시간대 <input id="riskFrom" type="number" min="0" max="23">시부터 <input id="riskTo" type="number" min="0" max="23">시까지</label>
+<label>하루 허용 <input id="limit" type="number" min="15" max="600">분</label>
+<label>나에게 남기는 말<textarea id="note"></textarea></label>
+<h3>남긴 글</h3><ul id="notes"></ul><h3>최근 7일</h3><ul id="week"></ul>
+<script src="core.js"></script><script src="options.js"></script></body></html>
