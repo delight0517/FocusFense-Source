@@ -1,6 +1,6 @@
 // ‘끌려가는 중’ 추정 계산. 화면과 저장소를 건드리지 않습니다.
 var PULL = (() => {
-  const BINS = 32;
+  const BINS = 32, VIS = 64; // VIS: 썸네일 특징 숫자(그림으로 되돌릴 수 없게 줄인 것)
   const NUM = ['dwell', 'back', 'pause', 'speed', 'slow', 'rewind', 'hover', 'still', 'keys', 'returns', 'session', 'hourSin', 'hourCos', 'shorts', 'streak', 'playing',
     'img', 'hasImg', 'gazeHold', 'blink', 'near', 'hasGaze', 'hr', 'hrv', 'hasHr'];
   // 제목 글자를 두 글자씩 해시한 칸. 글 자체는 남기지 않습니다.
@@ -10,10 +10,19 @@ var PULL = (() => {
     const n = Math.hypot(...v) || 1;
     return v.map((x) => +(x / n).toFixed(3));
   }
-  const row = (s) => [...NUM.map((k) => +s.f[k] || 0), ...(s.text || new Array(BINS).fill(0))];
+  const zeros = (n) => new Array(n).fill(0);
+  const row = (s) => [...NUM.map((k) => +s.f[k] || 0), ...(s.text || zeros(BINS)), ...(s.vis || zeros(VIS))];
+  // 긴 특징을 항상 같은 ±1 섞기로 64개로 줄입니다.
+  function shrink(v, n = VIS) {
+    const out = zeros(n);
+    let x = 12345;
+    for (let i = 0; i < v.length; i++) for (let j = 0; j < n; j++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; out[j] += x & 1 ? v[i] : -v[i]; }
+    const len = Math.hypot(...out) || 1;
+    return out.map((a) => +(a / len).toFixed(3));
+  }
   const sig = (z) => 1 / (1 + Math.exp(-z));
   function train(samples, { epochs = 300, lr = 0.1, l2 = 0.02 } = {}) {
-    const X = samples.map(row), y = samples.map((s) => s.y), d = NUM.length + BINS, n = X.length || 1;
+    const X = samples.map(row), y = samples.map((s) => s.y), d = NUM.length + BINS + VIS, n = X.length || 1;
     const mean = new Array(d).fill(0), sd = new Array(d).fill(1);
     for (let j = 0; j < NUM.length; j++) {
       mean[j] = X.reduce((a, r) => a + r[j], 0) / n;
@@ -73,6 +82,26 @@ var PULL = (() => {
     out.useModel = out.auc.model >= 0.7 && out.auc.model >= Math.max(out.auc.dwell, out.auc.hour, out.auc.past) + 0.05 && out.precision >= 0.5;
     return out;
   }
+  // 그림만 보고 ‘붙들릴 그림’을 미리 맞히는 개인 모델. 누구에게나 같은 자극 점수보다 나을 때만 씁니다.
+  const look = (s) => ({ f: {}, vis: s.vis });
+  function visual(samples, minN = 200, minPos = 50) {
+    const all = samples.filter((s) => s.vis).sort((a, b) => a.t - b.t), asked = all.filter((s) => s.src === 'ask');
+    const out = { n: asked.length, pos: asked.filter((s) => s.y === 1).length, ready: false, use: false, model: null };
+    if (out.n < minN || out.pos < minPos) return out;
+    const cut = asked[Math.floor(asked.length * 0.75)].t;
+    const tr = all.filter((s) => s.t < cut).map((s) => ({ ...look(s), y: s.y })), te = asked.filter((s) => s.t >= cut), y = te.map((s) => s.y);
+    const m = train(tr);
+    out.auc = auc(te.map((s) => predict(m, look(s))), y);
+    out.generic = auc(te.map((s) => s.f.img || 0), y);
+    out.ready = true;
+    out.use = out.auc >= 0.65 && out.auc >= out.generic + 0.05;
+    if (!out.use) return out;
+    const sure = tr.map((s) => [predict(m, s), s.y]);
+    out.threshold = 0.9;
+    for (let c = 0.3; c <= 0.9; c += 0.05) { const hit = sure.filter((p) => p[0] >= c); if (hit.length && hit.filter((p) => p[1]).length / hit.length >= 0.5) { out.threshold = +c.toFixed(2); break; } }
+    out.model = train(all.map((s) => ({ ...look(s), y: s.y })));
+    return out;
+  }
   function gazeFit(points) { // points: [{g:[..], x, y}] 릿지 회귀
     const A = points.map((p) => [1, ...p.g]), d = A[0].length;
     const solve = (t) => {
@@ -96,6 +125,6 @@ var PULL = (() => {
     if (flags & 16) for (; i + 1 < view.byteLength; i += 2) rr.push((view.getUint16(i, true) / 1024) * 1000);
     return { hr, rr };
   }
-  return { BINS, NUM, textBins, train, predict, auc, evaluate, gazeFit, gazeAt, hrv, parseHr };
+  return { BINS, VIS, NUM, shrink, visual, textBins, train, predict, auc, evaluate, gazeFit, gazeAt, hrv, parseHr };
 })();
 if (typeof module !== 'undefined') module.exports = PULL;

@@ -47,6 +47,18 @@ const tests = {
     assert(!JSON.stringify(p.store.ffaPull).includes('youtube.com'));
   },
   pullImage: async () => assert.equal((await page({ on: 'pullImage' })).d.getElementById('ffa-pull'), null),
+  pullVeil: async () => {
+    const PULL = require(path.join(dir, 'pull_core.js'));
+    // 특징 0번이 큰 그림에만 ‘예’: 자극 점수로는 못 가르고, 내 그림 모델은 가려야 함
+    const vec = (k) => PULL.shrink(Array.from({ length: 128 }, (_, i) => (i === k ? 1 : 0.01)));
+    const samples = Array.from({ length: 240 }, (_, i) => ({ t: i * 1000, src: 'ask', y: i % 3 ? 0 : 1, f: { img: 0.5 }, vis: vec(i % 3 ? 1 : 2) }));
+    const v = PULL.visual(samples);
+    assert(v.use && v.auc > 0.9 && v.generic === 0.5);
+    assert(PULL.predict(v.model, { f: {}, vis: vec(2) }) >= v.threshold);
+    assert(PULL.predict(v.model, { f: {}, vis: vec(1) }) < v.threshold);
+    assert.equal(PULL.visual(samples.slice(0, 50)).use, false);
+    assert.equal((await page({ on: 'pullVeil' })).d.querySelector('[data-ffa-pick]'), null);
+  },
   pullPractice: async () => {
     const p = await page({ on: ['pull', 'pullPractice'] });
     for (let i = 0; i < 50; i++) { p.skip(1); p.w.ffaPullTick(); await flush(); }
