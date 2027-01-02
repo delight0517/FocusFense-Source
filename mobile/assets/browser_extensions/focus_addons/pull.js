@@ -15,6 +15,14 @@
   async function save() {
     const cur = (await chrome.storage.local.get('ffaPull')).ffaPull;
     if (state.seen && !cur) { Object.assign(state, fresh()); return; } // 설정에서 ‘모두 지우기’를 눌렀음
+    if (cur) { // 다른 탭이 적은 기록과 합칩니다.
+      const join = (x = [], y = []) => [...new Map([...x, ...y].map((v) => [v.t, v])).values()].sort((p, q) => p.t - q.t);
+      state.samples = join(cur.samples, state.samples);
+      state.events = join(cur.events, state.events);
+      for (const [d, n] of Object.entries(cur.asked || {})) if (d === FFA.day(new Date())) state.asked[d] = Math.max(n, state.asked[d] || 0);
+      state.nextAsk = Math.max(state.nextAsk, cur.nextAsk || 0);
+      state.snooze = Math.max(state.snooze || 0, cur.snooze || 0);
+    }
     state.seen = 1;
     state.samples = state.samples.slice(-3000);
     state.events = state.events.slice(-1000);
@@ -94,6 +102,8 @@
   }
 
   async function ask() {
+    const cur = (await chrome.storage.local.get('ffaPull')).ffaPull;
+    if (cur) { state.asked = { ...state.asked, ...cur.asked }; if ((cur.nextAsk || 0) > Date.now()) { state.nextAsk = cur.nextAsk; return; } }
     const day = FFA.day(new Date());
     if ((state.asked[day] || 0) >= 6) return;
     state.asked = { [day]: (state.asked[day] || 0) + 1 };
