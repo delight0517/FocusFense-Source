@@ -1,0 +1,101 @@
+// ‘끌려가는 중’ 추정 계산. 화면과 저장소를 건드리지 않습니다.
+var PULL = (() => {
+  const BINS = 32;
+  const NUM = ['dwell', 'back', 'pause', 'speed', 'slow', 'rewind', 'hover', 'still', 'keys', 'returns', 'session', 'hourSin', 'hourCos', 'shorts', 'streak', 'playing',
+    'img', 'hasImg', 'gazeHold', 'blink', 'near', 'hasGaze', 'hr', 'hrv', 'hasHr'];
+  // 제목 글자를 두 글자씩 해시한 칸. 글 자체는 남기지 않습니다.
+  function textBins(s) {
+    const v = new Array(BINS).fill(0), t = String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    for (let i = 0; i < t.length - 1; i++) v[(t.charCodeAt(i) * 31 + t.charCodeAt(i + 1)) % BINS]++;
+    const n = Math.hypot(...v) || 1;
+    return v.map((x) => +(x / n).toFixed(3));
+  }
+  const row = (s) => [...NUM.map((k) => +s.f[k] || 0), ...(s.text || new Array(BINS).fill(0))];
+  const sig = (z) => 1 / (1 + Math.exp(-z));
+  function train(samples, { epochs = 300, lr = 0.1, l2 = 0.02 } = {}) {
+    const X = samples.map(row), y = samples.map((s) => s.y), d = NUM.length + BINS, n = X.length || 1;
+    const mean = new Array(d).fill(0), sd = new Array(d).fill(1);
+    for (let j = 0; j < NUM.length; j++) {
+      mean[j] = X.reduce((a, r) => a + r[j], 0) / n;
+      sd[j] = Math.sqrt(X.reduce((a, r) => a + (r[j] - mean[j]) ** 2, 0) / n) || 1;
+    }
+    const Z = X.map((r) => r.map((x, j) => (x - mean[j]) / sd[j])), w = new Array(d).fill(0);
+    let b = 0;
+    for (let e = 0; e < epochs; e++) {
+      const g = w.map((x) => x * l2);
+      let gb = 0;
+      for (let i = 0; i < Z.length; i++) {
+        let z = b; for (let j = 0; j < d; j++) z += w[j] * Z[i][j];
+        const err = (sig(z) - y[i]) / n;
+        for (let j = 0; j < d; j++) g[j] += err * Z[i][j];
+        gb += err;
+      }
+      for (let j = 0; j < d; j++) w[j] -= lr * g[j];
+      b -= lr * gb;
+    }
+    return { mean, sd, w, b };
+  }
+  function predict(m, s) {
+    const r = row(s);
+    let z = m.b; for (let j = 0; j < r.length; j++) z += m.w[j] * (r[j] - m.mean[j]) / m.sd[j];
+    return sig(z);
+  }
+  function auc(scores, y) {
+    let good = 0, all = 0;
+    for (let i = 0; i < y.length; i++) for (let k = 0; k < y.length; k++) if (y[i] === 1 && y[k] === 0) { all++; good += scores[i] > scores[k] ? 1 : scores[i] === scores[k] ? 0.5 : 0; }
+    return all ? good / all : 0.5;
+  }
+  // 채점: 아무 때나 물은 답의 뒤쪽 25%로만. 학습은 그보다 앞 시간의 모든 답.
+  function evaluate(samples, minN = 200, minPos = 50) {
+    const asked = samples.filter((s) => s.src === 'ask').sort((a, b) => a.t - b.t);
+    const out = { n: asked.length, pos: asked.filter((s) => s.y === 1).length, ready: false, useModel: false };
+    if (out.n < minN || out.pos < minPos) return out;
+    const cut = asked[Math.floor(asked.length * 0.75)].t;
+    const tr = samples.filter((s) => s.t < cut).sort((a, b) => a.t - b.t), te = asked.filter((s) => s.t >= cut), y = te.map((s) => s.y);
+    const m = train(tr), byHour = {};
+    for (const s of tr) { const h = new Date(s.t).getHours(); (byHour[h] ||= []).push(s.y); }
+    const avg = (a, dflt = 0.5) => (a && a.length ? a.reduce((x, v) => x + v, 0) / a.length : dflt);
+    const past = (s) => avg(samples.filter((p) => p.src === 'ask' && p.t < s.t).sort((a, b) => a.t - b.t).slice(-4).map((p) => p.y));
+    out.auc = {
+      model: auc(te.map((s) => predict(m, s)), y),
+      dwell: auc(te.map((s) => s.f.dwell), y),
+      hour: auc(te.map((s) => avg(byHour[new Date(s.t).getHours()])), y),
+      past: auc(te.map(past), y),
+    };
+    // 문턱은 학습 구간에서 맞는 비율이 절반 이상이 되는 가장 낮은 값
+    const scored = tr.map((s) => [predict(m, s), s.y]);
+    let thr = 0.9;
+    for (let c = 0.3; c <= 0.9; c += 0.05) { const hit = scored.filter((p) => p[0] >= c); if (hit.length && avg(hit.map((p) => p[1])) >= 0.5) { thr = c; break; } }
+    const flagged = te.filter((s) => predict(m, s) >= thr);
+    out.precision = flagged.length ? avg(flagged.map((s) => s.y)) : 0;
+    out.threshold = thr;
+    out.ready = true;
+    out.useModel = out.auc.model >= 0.7 && out.auc.model >= Math.max(out.auc.dwell, out.auc.hour, out.auc.past) + 0.05 && out.precision >= 0.5;
+    return out;
+  }
+  function gazeFit(points) { // points: [{g:[..], x, y}] 릿지 회귀
+    const A = points.map((p) => [1, ...p.g]), d = A[0].length;
+    const solve = (t) => {
+      const M = [...Array(d)].map((_, i) => [...Array(d)].map((_, j) => A.reduce((a, r) => a + r[i] * r[j], 0) + (i === j && i ? 1e-4 : 0)).concat(A.reduce((a, r, k) => a + r[i] * t[k], 0)));
+      for (let c = 0; c < d; c++) {
+        let p = c; for (let r = c + 1; r < d; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+        [M[c], M[p]] = [M[p], M[c]];
+        for (let r = 0; r < d; r++) if (r !== c && M[c][c]) { const f = M[r][c] / M[c][c]; for (let k = c; k <= d; k++) M[r][k] -= f * M[c][k]; }
+      }
+      return M.map((r, i) => (r[i] ? r[d] / r[i] : 0));
+    };
+    return { x: solve(points.map((p) => p.x)), y: solve(points.map((p) => p.y)) };
+  }
+  const gazeAt = (m, g) => ({ x: [1, ...g].reduce((a, v, i) => a + v * m.x[i], 0), y: [1, ...g].reduce((a, v, i) => a + v * m.y[i], 0) });
+  function hrv(rr) { if (rr.length < 3) return 0; let s = 0; for (let i = 1; i < rr.length; i++) s += (rr[i] - rr[i - 1]) ** 2; return Math.sqrt(s / (rr.length - 1)); }
+  function parseHr(view) { // Bluetooth Heart Rate Measurement
+    const flags = view.getUint8(0), wide = flags & 1;
+    let i = wide ? 3 : 2;
+    const hr = wide ? view.getUint16(1, true) : view.getUint8(1), rr = [];
+    if (flags & 8) i += 2;
+    if (flags & 16) for (; i + 1 < view.byteLength; i += 2) rr.push((view.getUint16(i, true) / 1024) * 1000);
+    return { hr, rr };
+  }
+  return { BINS, NUM, textBins, train, predict, auc, evaluate, gazeFit, gazeAt, hrv, parseHr };
+})();
+if (typeof module !== 'undefined') module.exports = PULL;

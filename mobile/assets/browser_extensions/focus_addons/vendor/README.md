@@ -1,0 +1,4 @@
+- tf.min.js: @tensorflow/tfjs 4.22.0, Apache-2.0
+- nsfw/: nsfwjs 4.3.0 MobileNetV2 weights (unpacked from the npm package), MIT (nsfw/LICENSE)
+- mediapipe/: @mediapipe/tasks-vision 1.5.0, Apache-2.0 (LICENSE, NOTICE)
+- face_landmarker.task (Apache-2.0) is not stored here; the sensor page downloads it once from Hugging Face.
