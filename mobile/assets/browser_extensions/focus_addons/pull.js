@@ -5,6 +5,7 @@
   const on = s.ffaOn || {}, cfg = s.ffaCfg || {};
   if (!on.pull || cfg.offDate === FFA.day(new Date())) return;
   const $ = (q) => [...document.querySelectorAll(q)];
+  const offWeek = !!on.weekSwap && FFA.offWeek(cfg.swapStart, new Date().toDateString()); // 끈 주: 묻기만 하고 끼어들지 않음
   const fresh = () => ({ samples: [], events: [], asked: {}, nextAsk: 0, sessionStart: 0, seen: 0, model: null, eval: null });
   const state = { ...fresh(), ...s.ffaPull };
   let view = '', w = null, streak = 0, returns = 0, lastTrigger = 0, triggers = [], open = false, pending = null;
@@ -24,6 +25,7 @@
       for (const [d, n] of Object.entries(cur.asked || {})) if (d === FFA.day(new Date())) state.asked[d] = Math.max(n, state.asked[d] || 0);
       state.nextAsk = Math.max(state.nextAsk, cur.nextAsk || 0);
       state.snooze = Math.max(state.snooze || 0, cur.snooze || 0);
+      state.lastAsk = Math.max(state.lastAsk || 0, cur.lastAsk || 0);
     }
     state.seen = 1;
     state.samples = state.samples.slice(-3000);
@@ -106,16 +108,25 @@
     save();
   }
 
-  async function ask() {
+  // src 'ask'는 아무 때나 물은 답(채점에 씀), 'unsure'는 헷갈려서 물은 답(배우는 데만 씀)
+  async function ask(src = 'ask') {
     const cur = (await chrome.storage.local.get('ffaPull')).ffaPull;
-    if (cur) { state.asked = { ...state.asked, ...cur.asked }; if ((cur.nextAsk || 0) > Date.now()) { state.nextAsk = cur.nextAsk; return; } }
+    if (cur) {
+      state.asked = { ...state.asked, ...cur.asked };
+      state.lastAsk = Math.max(state.lastAsk || 0, cur.lastAsk || 0);
+      if (src === 'ask' && (cur.nextAsk || 0) > Date.now()) { state.nextAsk = cur.nextAsk; return; }
+    }
+    if (src === 'unsure' && Date.now() - (state.lastAsk || 0) < 30 * 60000) return;
     const day = FFA.day(new Date());
-    if ((state.asked[day] || 0) >= 6) return;
+    if ((state.asked[day] || 0) >= (on.smartAsk ? 4 : 6)) return;
     state.asked = { [day]: (state.asked[day] || 0) + 1 };
-    state.nextAsk = Date.now() + (5 + Math.random() * 20) * 60000;
+    state.lastAsk = Date.now();
+    // 덜 묻기를 켜면 아무 때나 묻는 간격을 두 배로
+    if (src === 'ask') state.nextAsk = Date.now() + (5 + Math.random() * 20) * (on.smartAsk ? 2 : 1) * 60000;
+    await save();
     const snap = features();
     const a = await box('방금 여기에 붙들려 있었나요?', ['예', '아니요', '넘기기']);
-    if (a === '예' || a === '아니요') await record(snap, a === '예' ? 1 : 0, 'ask'); else await save();
+    if (a === '예' || a === '아니요') await record(snap, a === '예' ? 1 : 0, src); else await save();
   }
 
   // 언제 끼어들지: 검증 통과면 내 모델, 검증에서 지면 시간 규칙, 아직이면 연습을 켠 때만 시간 규칙
@@ -140,6 +151,7 @@
 
   async function nudge(snap) {
     const now = Date.now();
+    if (offWeek) return;
     triggers = triggers.filter((t) => now - t < 3600000);
     if (triggers.length >= 3 || now - lastTrigger < 300000 || (state.snooze || 0) > now) return;
     triggers.push(now); lastTrigger = now;
@@ -170,6 +182,7 @@
     for (const it of r.items || []) vecs.set(it.url, it.vec);
     const main = (look && r.items?.find((it) => it.url === src(look))) || [...(r.items || [])].sort((a, b) => b.score - a.score)[0];
     vis = main?.vec || null;
+    if (offWeek) return;
     for (const it of r.items || []) if (it.score >= STRONG) strong.add(it.url);
     veil(shown);
     veilStrong(shown);
@@ -240,6 +253,7 @@
     if (!state.nextAsk) state.nextAsk = now + (3 + Math.random() * 12) * 60000;
     if (now >= state.nextAsk) return ask();
     const snap = features();
+    if (on.smartAsk && ticks % 5 === 0 && PULL.unsure(state.model, snap) && Date.now() - (state.lastAsk || 0) >= 30 * 60000) return ask('unsure');
     if (ticks % 5 === 0 && !pending && flagged(snap)) await nudge(snap);
   }
 

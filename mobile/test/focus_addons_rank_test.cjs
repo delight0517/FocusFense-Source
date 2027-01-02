@@ -15,4 +15,12 @@ const m = { mean: new Array(n).fill(0), sd: new Array(n).fill(1), w: new Array(n
 m.w[P.NUM.indexOf('back')] = 1; m.w[P.NUM.indexOf('dwell')] = 0.1;
 assert.equal(P.why(m, { f: { ...zero, back: 5, dwell: 3 } }), '되올림이 잦아서');
 assert.equal(P.why(m, { f: zero }), '지금까지의 답과 비슷한 순간이라서');
+assert.equal(FFA.offWeek('Sat Jan 02 2027', 'Fri Jan 08 2027'), false);
+assert.equal(FFA.offWeek('Sat Jan 02 2027', 'Sat Jan 09 2027'), true);
+assert.equal(FFA.offWeek('Sat Jan 02 2027', 'Sat Jan 16 2027'), false);
+assert.deepEqual(FFA.swapSummary({ a: { sec: 600, off: false }, b: { sec: 1800, off: true } }), { on: { days: 1, min: 10 }, off: { days: 1, min: 30 } });
+const flat = { ...m, w: new Array(n).fill(0) };
+assert(P.unsure(flat, { f: zero }));
+assert(!P.unsure({ ...flat, b: 3 }, { f: zero }));
+assert(!P.unsure(null, { f: zero }));
 console.log('rank features passed');

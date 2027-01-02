@@ -5,6 +5,7 @@ var FFA = {
     ['pullImage', '끌림 알아채기(실험)', '썸네일 자극 점수를 기기 안 AI로 계산(점수만 저장)'],
     ['pullVeil', '끌림 알아채기(실험)', '내 답으로 배운 그림 모델이 통과하면, 붙들릴 것 같은 썸네일만 미리 옅게(올리면 보임)'],
     ['pullPractice', '끌림 알아채기(실험)', '답이 모이기 전에도 45초 머물면 멈춤 창 미리 써 보기'],
+    ['smartAsk', '끌림 알아채기(실험)', '덜 묻기: 하루 4번까지, 절반은 아무 때나, 절반은 모델이 헷갈리는 순간에'],
     ['pauseCompare', '끌림 알아채기(실험)', '멈춤 창 방식(질문·10초 숨·바로 닫기)을 섞어 나에게 듣는 것 비교'],
     ['veilStrong', '끌림 알아채기(실험)', '자극 점수가 높은 썸네일은 처음부터 흐리게(올려도 안 보임)'],
     ['calmTitles', '화면 정리', '제목의 !!! ??? 이모지와 대문자 낚시를 차분하게'],
@@ -38,6 +39,7 @@ var FFA = {
     ['lectureAction', '남기기', '다음 강의를 보기 전에 해 볼 것 하나 적기'],
     ['inOut', '기록', '오늘 본 시간과 내가 남긴 글 수 보기'],
     ['week', '기록', '최근 7일 본 시간 보기'],
+    ['weekSwap', '기록', '한 주는 켜고 한 주는 꺼서 정말 줄었는지 비교(4주 이상, 끈 주에는 줄이는 기능이 쉼)'],
     ['offToday', '기록', '시험·여행일: 오늘 하루 모두 끄기'],
   ],
   calm: (t) => {
@@ -52,6 +54,13 @@ var FFA = {
     }).filter((t) => t && (t.name || t.url));
     const timed = items.find((t) => t.from !== undefined && FFA.inRange(hour, +t.from, +t.to));
     return timed || items.find((t) => t.from === undefined) || null;
+  },
+  // 번갈아 비교: 시작한 주는 켬, 다음 주는 끔
+  offWeek: (start, today) => Math.floor(Math.round((new Date(today) - new Date(start)) / 864e5) / 7) % 2 === 1,
+  // 날짜별 { sec, off } 기록에서 켠 주·끈 주의 하루 평균(분)
+  swapSummary: (days) => {
+    const avg = (off) => { const a = Object.values(days || {}).filter((d) => !!d.off === off); return { days: a.length, min: a.length ? Math.round(a.reduce((s, d) => s + d.sec, 0) / a.length / 60) : 0 }; };
+    return { on: avg(false), off: avg(true) };
   },
   day: (d) => `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`,
   night: (d) => d.getHours() < 5,

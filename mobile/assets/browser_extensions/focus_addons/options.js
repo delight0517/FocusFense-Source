@@ -15,6 +15,7 @@
       if (id === 'offToday') cfg.offDate = box.checked ? today : '';
       else on[id] = box.checked;
       if (id === 'taper' && box.checked) cfg.taperStart = new Date().toDateString();
+      if (id === 'weekSwap' && box.checked) cfg.swapStart = new Date().toDateString();
       await chrome.storage.local.set({ ffaOn: on, ffaCfg: cfg });
     };
   }
@@ -42,6 +43,13 @@
     wait.remove();
     row('그림 점수 AI', !!r?.ok, '인터넷 연결을 확인하고 확장을 새로고침하세요');
   };
+  const swapLine = document.getElementById('swap');
+  if (swapLine && on.weekSwap) {
+    const { ffaSwap } = await chrome.storage.local.get('ffaSwap');
+    const r = FFA.swapSummary(ffaSwap);
+    const now = FFA.offWeek(cfg.swapStart, new Date().toDateString()) ? '끈 주' : '켠 주';
+    swapLine.textContent = `번갈아 비교: 이번 주는 ${now}. 켠 주 하루 평균 ${r.on.min}분(${r.on.days}일), 끈 주 ${r.off.min}분(${r.off.days}일). 양쪽 14일씩 모이기 전에는 참고만 하세요.`;
+  }
   const status = document.getElementById('pullStatus');
   if (status && typeof PULL !== 'undefined') {
     const { ffaPull } = await chrome.storage.local.get('ffaPull');

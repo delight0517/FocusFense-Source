@@ -59,6 +59,8 @@ var PULL = (() => {
     NUM.forEach((k, j) => { const c = m.w[j] * (r[j] - m.mean[j]) / m.sd[j]; if (WHY[k] && c > top) { top = c; best = WHY[k]; } });
     return best || '지금까지의 답과 비슷한 순간이라서';
   }
+  // 모델이 가장 헷갈리는 순간(예·아니요가 반반에 가까움)
+  const unsure = (m, s) => !!m && Math.abs(predict(m, s) - 0.5) < 0.15;
   function auc(scores, y) {
     let good = 0, all = 0;
     for (let i = 0; i < y.length; i++) for (let k = 0; k < y.length; k++) if (y[i] === 1 && y[k] === 0) { all++; good += scores[i] > scores[k] ? 1 : scores[i] === scores[k] ? 0.5 : 0; }
@@ -135,6 +137,6 @@ var PULL = (() => {
     if (flags & 16) for (; i + 1 < view.byteLength; i += 2) rr.push((view.getUint16(i, true) / 1024) * 1000);
     return { hr, rr };
   }
-  return { BINS, VIS, NUM, why, shrink, visual, textBins, train, predict, auc, evaluate, gazeFit, gazeAt, hrv, parseHr };
+  return { BINS, VIS, NUM, why, unsure, shrink, visual, textBins, train, predict, auc, evaluate, gazeFit, gazeAt, hrv, parseHr };
 })();
 if (typeof module !== 'undefined') module.exports = PULL;
