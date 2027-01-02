@@ -7,6 +7,8 @@ path{fill:none;stroke:#888;transition:opacity 1.5s,stroke 1.5s}path.load{stroke:
 <p>지난 14일 방문 기록으로 지도를 그립니다. 사이트 이름만 쓰고, 기록은 이 브라우저 밖으로 나가지 않습니다.</p>
 <p><button id="draw">내 기록으로 지도 그리기</button> <button id="after" hidden>덜어 낸 모습 보기</button></p>
 <p id="msg"></p>
+<div id="next" hidden><h3>지금 다음 한 걸음</h3><p id="advice"></p><p id="accuracy"></p>
+<label><input type="checkbox" id="tell"> 이동할 때 아이콘에 알려 주기 (확신할 때만)</label></div>
 <div id="home" hidden><h3>내 새 첫 화면 (바로 가는 길)</h3><p id="goals"></p></div>
 <svg id="map" viewBox="0 0 900 480" hidden></svg>
 <div id="rest" hidden>
