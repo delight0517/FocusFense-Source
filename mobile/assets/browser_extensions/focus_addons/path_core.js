@@ -135,6 +135,70 @@ var PATHS = (() => {
     return { walls: mine.length, test: te.length, mine: { drift: hits(mine, false), arrived: hits(mine, true) }, plain: { drift: hits(plain, false), arrived: hits(plain, true) } };
   }
 
-  return { S, key, host, trips, label, learn, graph, skeleton, score };
+  // 다음 한 걸음 예측: 직전 두 곳 → 직전 한 곳 → 시간대 → 전체 순으로 섞는 작은 통계 모델
+  const END = '(끝)';
+  const slot = (t) => 'h' + Math.floor(new Date(t).getHours() / 4);
+  const ctxs = (prefix, t) => [[prefix.slice(-2).join(' '), 0.5], [prefix.slice(-1)[0], 0.3], [prefix.slice(-1)[0] + '@' + slot(t), 0.15], ['*', 0.05]];
+  function model(list) {
+    const m = {};
+    for (const trip of list) {
+      const p = [S, ...trip.path, END];
+      for (let i = 1; i < p.length; i++) for (const [c] of ctxs(p.slice(0, i), trip.t)) { const row = (m[c] ||= {}); row[p[i]] = (row[p[i]] || 0) + 1; }
+    }
+    return m;
+  }
+  // [[사이트, 확률]] 큰 순서. 본 적 없는 맥락의 몫은 빠지므로 확률이 낮게 나와 말을 아낍니다.
+  function predict1(m, prefix, t) {
+    const out = {};
+    for (const [c, w] of ctxs(prefix, t)) {
+      const row = m[c];
+      if (!row) continue;
+      const total = Object.values(row).reduce((a, b) => a + b, 0);
+      for (const [h, n] of Object.entries(row)) out[h] = (out[h] || 0) + (w * n) / (total + 1); // +1: 몇 번 안 본 맥락은 덜 믿음
+    }
+    return Object.entries(out).sort((a, b) => b[1] - a[1]);
+  }
+  const steps = (list) => list.flatMap((trip) => { const p = [S, ...trip.path, END]; return p.slice(1).map((next, i) => ({ prefix: p.slice(0, i + 1), next, t: trip.t })); });
+  // 말해도 되는 확신 문턱: 앞 기간의 뒤 1/4에서 10번 중 7번 이상 맞는 가장 낮은 값
+  function threshold(list) {
+    const cut = Math.floor(list.length * 0.75), m = model(list.slice(0, cut));
+    const tries = steps(list.slice(cut)).map((s) => { const [h, p] = predict1(m, s.prefix, s.t)[0] || ['', 0]; return { p, ok: h === s.next }; });
+    for (let th = 0.3; th < 0.96; th += 0.05) {
+      const said = tries.filter((x) => x.p >= th);
+      if (said.length >= 10 && said.filter((x) => x.ok).length / said.length >= 0.7) return +th.toFixed(2);
+    }
+    return null; // 기준을 못 넘으면 말하지 않습니다.
+  }
+  // 채점: 앞 70%로 배우고 뒤 30%의 모든 걸음에서 확인. 단순 기준 = 가장 자주 가는 곳 찍기
+  function scoreNext(list) {
+    const cut = Math.floor(list.length * 0.7), tr = list.slice(0, cut), m = model(tr), th = threshold(tr), test = steps(list.slice(cut));
+    const top = Object.entries(m['*'] || {}).sort((a, b) => b[1] - a[1])[0]?.[0];
+    const r = { n: test.length, top1: 0, top3: 0, base: 0, said: 0, right: 0, th };
+    for (const s of test) {
+      const p = predict1(m, s.prefix, s.t);
+      if (p[0]?.[0] === s.next) r.top1++;
+      if (p.slice(0, 3).some(([h]) => h === s.next)) r.top3++;
+      if (top === s.next) r.base++;
+      if (th !== null && p[0]?.[1] >= th) { r.said++; if (p[0][0] === s.next) r.right++; }
+    }
+    return r;
+  }
+  // 추천 하나: 확신할 때만. 흘러가기 쉬운 곳이 예상되면 이 시간대에 잘 닿던 도착지를 대신 권합니다.
+  function advise(saved, prefix, t) {
+    if (!saved || saved.th === null) return null;
+    const [h, p] = predict1(saved.m, prefix, t)[0] || [];
+    if (!h || h === END || p < saved.th) return null;
+    const goal = saved.goals[slot(t)] || saved.goals['*'];
+    return { next: h, p, instead: saved.drift.includes(h) && goal !== h ? goal || null : null };
+  }
+  function pack(list, marks) {
+    const count = {}, { nodes } = graph(list);
+    for (const t of list) if (t.ok && t.end_i >= 0 && isGoal(marks, t.path[t.end_i])) for (const c of [slot(t.t), '*']) { const row = (count[c] ||= {}); row[t.path[t.end_i]] = (row[t.path[t.end_i]] || 0) + 1; }
+    const goals = Object.fromEntries(Object.entries(count).map(([c, row]) => [c, Object.entries(row).sort((a, b) => b[1] - a[1])[0][0]]));
+    const drift = [...nodes].filter(([h, n]) => !isGoal(marks, h) && n.ok / n.trips < 0.3).map(([h]) => h);
+    return { m: model(list), th: threshold(list), goals, drift };
+  }
+
+  return { S, END, key, host, trips, label, learn, graph, skeleton, score, model, predict: predict1, scoreNext, advise, pack };
 })();
 if (typeof module !== 'undefined') module.exports = PATHS;

@@ -39,4 +39,11 @@ assert.equal(P.label([list[0]], marks, { [list[0].t]: 'pulled' })[0].ok, false);
 const answers = Object.fromEntries(labeled.map((t) => [t.t, t.ok ? 'found' : 'pulled']));
 assert.equal(P.learn(list, {}).use, false);
 assert.equal(P.learn(list, answers).use, true);
-console.log('path_core ok', s);
+const n = P.scoreNext(labeled);
+assert(n.top1 / n.n > n.base / n.n);
+assert(n.said > 0 && n.right / n.said >= 0.7);
+assert.equal(P.predict(P.model(labeled), [P.S, 'search.com', 'video.com'], base)[0][0], 'feed.com');
+const packed = P.pack(labeled, marks);
+assert.deepEqual(P.advise(packed, [P.S, 'search.com', 'video.com'], base).instead, 'docs.com'); // 흘러갈 곳 대신 도착지
+assert.equal(P.advise(packed, [P.S, 'never.com'], base), null); // 모르면 말하지 않음
+console.log('path_core ok', s, n);

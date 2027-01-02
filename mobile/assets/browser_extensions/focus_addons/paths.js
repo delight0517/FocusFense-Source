@@ -55,6 +55,23 @@
     const marked = Object.values(data.marks).some((v) => v === 'goal' || v === 'rest') || Object.keys(data.answers).length;
     $('msg').textContent = marked ? `이동 ${list.length}번, 도착 ${labeled.filter((t) => t.ok).length}번. 초록은 남길 길, 빨간 점선은 덜어 낼 후보입니다.` : '먼저 아래 1번에서 ‘도착지’를 골라 주세요. 그래야 남길 길이 정해집니다.';
 
+    const saved = PATHS.pack(labeled, data.marks), lastTrip = list[list.length - 1];
+    const recent = Date.now() - lastTrip.end < 30 * 60000;
+    const prefix = [PATHS.S, ...(recent ? lastTrip.path : [])];
+    const a = PATHS.advise(saved, prefix, Date.now());
+    const usual = saved.goals['h' + Math.floor(new Date().getHours() / 4)] || saved.goals['*'];
+    $('next').hidden = false;
+    $('advice').textContent = a ? `다음은 ${a.next} 같아요 (${Math.round(a.p * 100)}%).` + (a.instead ? ` 흘러가기 쉬운 곳이라 ${a.instead}를 권해요.` : '') : 'AI가 아직 확신이 없어 다음 곳은 말하지 않아요.' + (usual ? ` 이 시간에 자주 닿던 곳은 ${usual}예요.` : '');
+    const n = PATHS.scoreNext(labeled), pct = (x, d) => Math.round((100 * x) / d) + '%';
+    $('accuracy').textContent = n.n ? `내 기록 시험(${n.n}걸음): 1순위 적중 ${pct(n.top1, n.n)}, 3순위 안 ${pct(n.top3, n.n)} · 가장 자주 가는 곳 찍기 ${pct(n.base, n.n)}` + (n.said ? ` · 확신할 때만 말하면 ${pct(n.right, n.said)} (전체 걸음의 ${pct(n.said, n.n)}에서 말함)` : ' · 아직 확신 기준을 넘는 걸음이 없어요') : '';
+    $('tell').checked = !!data.tell;
+    $('tell').onchange = async () => {
+      data.tell = $('tell').checked && (await chrome.permissions.request({ permissions: ['webNavigation'] }));
+      await save(); render();
+    };
+    data.next = data.tell ? saved : null;
+    save();
+
     const goals = $('goals'); goals.textContent = ''; $('home').hidden = !marked;
     for (const [h, v] of Object.entries(data.marks)) if (v !== 'through') { const a = el('a', h, goals); a.href = 'https://' + h; goals.append(' · '); }
 

@@ -31,6 +31,17 @@ async function onNav({ tabId, frameId, url }) {
     return;
   }
   await chrome.storage.session.set({ ffaAt: { ...at, [tabId]: to } });
+  if (from !== to) await tell(tabId, to, ffaPath);
+}
+// 다음 한 걸음 알려 주기: 아이콘 글자와 설명으로만. 확신이 없으면 비웁니다.
+async function tell(tabId, to, ffaPath) {
+  const { ffaTrail = {} } = await chrome.storage.session.get('ffaTrail');
+  const last = ffaTrail[tabId];
+  const path = last && Date.now() - last.t < 30 * 60000 ? [...last.path, to].slice(-2) : [PATHS.S, to];
+  await chrome.storage.session.set({ ffaTrail: { ...ffaTrail, [tabId]: { path, t: Date.now() } } });
+  const a = ffaPath?.tell ? PATHS.advise(ffaPath.next, path, Date.now()) : null;
+  await chrome.action.setBadgeText({ tabId, text: a ? (a.instead ? '!' : '→') : '' });
+  await chrome.action.setTitle({ tabId, title: a ? `다음은 ${a.next} 같아요` + (a.instead ? ` · 대신 ${a.instead}` : '') : '설정 열기' });
 }
 let watching = false;
 function watchNav() {
