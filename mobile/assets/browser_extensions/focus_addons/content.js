@@ -87,6 +87,7 @@
     if (on.lectureAction && /\/watch/.test(path) && /강의|강좌|tutorial|lecture/i.test(document.title)) { const a = await card('이 강의에서 해 볼 것 하나를 적어 두면 좋아요.', { input: '예: 단축키 하나 써 보기' }); if (a) await addNote('action', a.text); }
   }
 
+  let swap = null; // 번갈아 비교 중이면 'on' 또는 'off'
   async function second() {
     const today = FFA.day(new Date());
     if (day.date !== today) { day = { date: today, sec: 0, notes: 0 }; extra = 0; }
@@ -96,6 +97,11 @@
       const { ffaDays = {} } = await chrome.storage.local.get('ffaDays');
       ffaDays[today] = day;
       await save('ffaDays', Object.fromEntries(Object.entries(ffaDays).slice(-14)));
+      if (swap) {
+        const { ffaSwap = {} } = await chrome.storage.local.get('ffaSwap');
+        ffaSwap[today] = { sec: day.sec, off: swap === 'off' };
+        await save('ffaSwap', Object.fromEntries(Object.entries(ffaSwap).slice(-120)));
+      }
     }
     if (cfg.offDate === today) return;
     const idle = Date.now() - idleAt > 600000;
@@ -148,6 +154,11 @@
     const today = FFA.day(new Date());
     day = s.ffaDays?.[today] || { date: today, sec: 0, notes: 0 };
     if (cfg.offDate === today) on = {};
+    else if (on.weekSwap) {
+      swap = FFA.offWeek(cfg.swapStart, new Date().toDateString()) ? 'off' : 'on';
+      // 끈 주에는 시간 재기와 남기기만 둡니다.
+      if (swap === 'off') on = Object.fromEntries(['weekSwap', 'curiosity', 'learned', 'ideaDump', 'week'].map((k) => [k, on[k]]));
+    }
     if (!Object.values(on).some(Boolean)) return;
     for (const n of ['mousemove', 'keydown', 'wheel', 'touchstart', 'click']) addEventListener(n, () => (idleAt = Date.now()), { passive: true, capture: true });
     addEventListener('keydown', key, true);
