@@ -1,3 +1,5 @@
-{"manifest_version":3,"name":"FocusFense 집중 도우미","version":"0.1.0","description":"YouTube·Instagram용 덜 끌리게 하는 기능 모음. 모두 꺼진 상태로 시작합니다.",
-"permissions":["storage"],"options_page":"options.html","action":{"default_title":"설정 열기"},"background":{"service_worker":"bg.js"},
-"content_scripts":[{"matches":["*://*.youtube.com/*","*://*.instagram.com/*"],"js":["core.js","content.js"],"run_at":"document_idle"}]}
+{"manifest_version":3,"name":"FocusFense 집중 도우미","version":"0.2.0","description":"YouTube·Instagram용 덜 끌리게 하는 기능 모음. 모두 꺼진 상태로 시작합니다.",
+"permissions":["storage","offscreen"],
+"host_permissions":["https://*.ytimg.com/*","https://*.cdninstagram.com/*","https://*.fbcdn.net/*","https://huggingface.co/*","https://*.hf.co/*"],
+"content_security_policy":{"extension_pages":"script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"},"options_page":"options.html","action":{"default_title":"설정 열기"},"background":{"service_worker":"bg.js"},
+"content_scripts":[{"matches":["*://*.youtube.com/*","*://*.instagram.com/*"],"js":["core.js","content.js","pull_core.js","pull.js"],"run_at":"document_idle"}]}

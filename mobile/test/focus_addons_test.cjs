@@ -16,7 +16,8 @@ async function page({ on, cfg = {}, at = '2027-01-02T14:00:00', url = 'https://w
   w.setInterval = (f) => every.push(f); w.setTimeout = (f, ms) => later.push([f, ms]); w.clearInterval = () => {};
   w.HTMLMediaElement.prototype.pause = function () {};
   w.chrome = { storage: { local: { get: async () => structuredClone(store), set: async (o) => Object.assign(store, structuredClone(o)) } } };
-  w.eval(src('core.js') + src('content.js'));
+  w.chrome.runtime = { sendMessage: async () => null };
+  w.eval(src('core.js') + src('content.js') + src('pull_core.js') + src('pull.js'));
   await flush();
   const d = w.document;
   return {
@@ -37,6 +38,22 @@ const video = (p, extra = {}) => { const v = p.d.querySelector('video'); Object.
 const today = FFA.day(new Date('2027-01-02T14:00:00'));
 
 const tests = {
+  pull: async () => {
+    const p = await page({ on: 'pull', title: '비밀 제목' });
+    p.w.ffaPullTick(); await flush(); p.skip(3600); p.w.ffaPullTick(); await flush();
+    const box = p.d.getElementById('ffa-pull'); assert(box.textContent.includes('붙들려'));
+    [...box.querySelectorAll('button')][0].click(); await flush();
+    assert.equal(p.store.ffaPull.samples[0].y, 1); assert(!JSON.stringify(p.store.ffaPull).includes('비밀'));
+    assert(!JSON.stringify(p.store.ffaPull).includes('youtube.com'));
+  },
+  pullImage: async () => assert.equal((await page({ on: 'pullImage' })).d.getElementById('ffa-pull'), null),
+  pullPractice: async () => {
+    const p = await page({ on: ['pull', 'pullPractice'] });
+    for (let i = 0; i < 50; i++) { p.skip(1); p.w.ffaPullTick(); await flush(); }
+    const box = p.d.getElementById('ffa-pull'); assert(box.textContent.includes('찾던 것'));
+    [...box.querySelectorAll('button')].find((b) => b.textContent === '아니에요').click(); await flush();
+    assert.equal(p.store.ffaPull.samples[0].src, 'overlay');
+  },
   calmTitles: async () => { const p = await page({ on: 'calmTitles', body: '<a id="video-title">🔥 SHOCKING 결말!!!</a>' }); assert.equal(p.d.getElementById('video-title').textContent, 'Shocking 결말'); },
   grayThumbs: async () => assert((await page({ on: 'grayThumbs' })).css().includes('grayscale(1)')),
   blurThumbs: async () => assert((await page({ on: 'blurThumbs' })).css().includes(':hover')),
