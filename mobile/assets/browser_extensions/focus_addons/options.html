@@ -7,6 +7,9 @@
 <label>위험 시간대 <input id="riskFrom" type="number" min="0" max="23">시부터 <input id="riskTo" type="number" min="0" max="23">시까지</label>
 <label>하루 허용 <input id="limit" type="number" min="15" max="600">분</label>
 <label>나에게 남기는 말<textarea id="note"></textarea></label>
+<label>하려던 일(멈춤 창에서 ‘닫기’를 누르면 열려요)<textarea id="todo" placeholder="한 줄에 하나. 예) 9-18 과제 https://example.com"></textarea></label>
+<h3>설치 점검</h3>
+<p><button id="check" type="button">점검하기</button></p><ul id="checks"></ul>
 <h3>끌림 알아채기(실험)</h3>
 <p id="pullStatus"></p>
 <p><a href="sensor.html" target="_blank">시선·심박 센서 연결하기</a> · <button id="pullDelete" type="button">모은 기록 모두 지우기</button></p>

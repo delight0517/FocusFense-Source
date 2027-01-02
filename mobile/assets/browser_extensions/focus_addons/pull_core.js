@@ -49,6 +49,16 @@ var PULL = (() => {
     let z = m.b; for (let j = 0; j < r.length; j++) z += m.w[j] * (r[j] - m.mean[j]) / m.sd[j];
     return sig(z);
   }
+  // 멈춤 창이 왜 떴는지: 모델에서 점수를 가장 많이 올린 신호 한 가지
+  const WHY = { dwell: '한 화면에 오래 머물러서', back: '되올림이 잦아서', pause: '멈춰 보는 일이 잦아서', slow: '평소보다 스크롤이 느려져서', rewind: '되감기가 잦아서',
+    hover: '그림 위에 오래 머물러서', still: '손이 멈춘 시간이 길어서', returns: '탭으로 자꾸 돌아와서', session: '이어서 본 시간이 길어서', shorts: '쇼츠를 보고 있어서',
+    streak: '쇼츠를 연달아 봐서', img: '썸네일 자극 점수가 높아서', gazeHold: '눈이 한 그림에 오래 머물러서', near: '화면에 가까워져서', hr: '심박이 평소와 달라서' };
+  function why(m, s) {
+    const r = row(s);
+    let best = '', top = 0;
+    NUM.forEach((k, j) => { const c = m.w[j] * (r[j] - m.mean[j]) / m.sd[j]; if (WHY[k] && c > top) { top = c; best = WHY[k]; } });
+    return best || '지금까지의 답과 비슷한 순간이라서';
+  }
   function auc(scores, y) {
     let good = 0, all = 0;
     for (let i = 0; i < y.length; i++) for (let k = 0; k < y.length; k++) if (y[i] === 1 && y[k] === 0) { all++; good += scores[i] > scores[k] ? 1 : scores[i] === scores[k] ? 0.5 : 0; }
@@ -125,6 +135,6 @@ var PULL = (() => {
     if (flags & 16) for (; i + 1 < view.byteLength; i += 2) rr.push((view.getUint16(i, true) / 1024) * 1000);
     return { hr, rr };
   }
-  return { BINS, VIS, NUM, shrink, visual, textBins, train, predict, auc, evaluate, gazeFit, gazeAt, hrv, parseHr };
+  return { BINS, VIS, NUM, why, shrink, visual, textBins, train, predict, auc, evaluate, gazeFit, gazeAt, hrv, parseHr };
 })();
 if (typeof module !== 'undefined') module.exports = PULL;

@@ -66,6 +66,9 @@ const tests = {
     [...box.querySelectorAll('button')].find((b) => b.textContent === '아니에요').click(); await flush();
     assert.equal(p.store.ffaPull.samples[0].src, 'overlay');
   },
+  // 멈춤 창 쪽 기능은 pull.js 가 맡고, 여기서는 켜도 화면이 그대로인지만 봅니다.
+  pauseCompare: async () => assert.equal((await page({ on: 'pauseCompare' })).text(), ''),
+  veilStrong: async () => assert.equal((await page({ on: 'veilStrong' })).css(), ''),
   calmTitles: async () => { const p = await page({ on: 'calmTitles', body: '<a id="video-title">🔥 SHOCKING 결말!!!</a>' }); assert.equal(p.d.getElementById('video-title').textContent, 'Shocking 결말'); },
   grayThumbs: async () => assert((await page({ on: 'grayThumbs' })).css().includes('grayscale(1)')),
   blurThumbs: async () => assert((await page({ on: 'blurThumbs' })).css().includes(':hover')),
