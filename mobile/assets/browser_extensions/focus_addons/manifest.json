@@ -1,4 +1,4 @@
-{"manifest_version":3,"name":"FocusFense 집중 도우미","version":"0.4.0","description":"YouTube·Instagram용 덜 끌리게 하는 기능 모음. 모두 꺼진 상태로 시작합니다.",
+{"manifest_version":3,"name":"FocusFense 집중 도우미","version":"0.5.0","description":"YouTube·Instagram용 덜 끌리게 하는 기능 모음. 모두 꺼진 상태로 시작합니다.",
 "permissions":["storage","offscreen"],
 "optional_permissions":["history","webNavigation"],
 "host_permissions":["https://*.ytimg.com/*","https://*.cdninstagram.com/*","https://*.fbcdn.net/*","https://huggingface.co/*","https://*.hf.co/*"],

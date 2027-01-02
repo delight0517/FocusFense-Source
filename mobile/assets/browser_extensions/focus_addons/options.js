@@ -31,6 +31,10 @@
     if (e.ready) lines.push(`구분 점수(AUC) 내 모델 ${e.auc.model.toFixed(2)}, 머문 시간 ${e.auc.dwell.toFixed(2)}, 시각 ${e.auc.hour.toFixed(2)}, 직전 답 ${e.auc.past.toFixed(2)}`, e.useModel ? '내 모델을 씁니다.' : '아직 단순 규칙보다 낫지 않아 45초 규칙을 씁니다.');
     else lines.push('모이기 전에는 채점하지 않아요.');
     const stay = (shown) => { const a = (ffaPull?.events || []).filter((x) => x.shown === shown); return a.length ? `${Math.round(a.reduce((s, x) => s + x.stay, 0) / a.length)}초(${a.length}번)` : '없음'; };
+    const v = PULL.visual(ffaPull?.samples || []);
+    if (v.ready) lines.push(`그림만 보고 맞히기(AUC): 내 그림 모델 ${v.auc.toFixed(2)}, 누구에게나 같은 자극 점수 ${v.generic.toFixed(2)}. ` + (v.use ? '내 그림 모델을 씁니다.' : '아직 낫지 않아 쓰지 않습니다.'));
+    const clicks = (k) => (ffaPull?.events || []).filter((x) => x.veil === k).length;
+    if (clicks('veiled') + clicks('open')) lines.push(`후보 썸네일을 누른 수: 가린 것 ${clicks('veiled')}, 안 가린 것 ${clicks('open')} (가린 쪽이 더 많으면 끄세요)`);
     lines.push(`그 뒤 머문 시간: 멈춤 창 ${stay(true)}, 안 띄움 ${stay(false)}`);
     status.style.whiteSpace = 'pre-line';
     status.textContent = lines.join('\n');

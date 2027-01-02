@@ -8,7 +8,9 @@
   const fresh = () => ({ samples: [], events: [], asked: {}, nextAsk: 0, sessionStart: 0, seen: 0, model: null, eval: null });
   const state = { ...fresh(), ...s.ffaPull };
   let view = '', w = null, streak = 0, returns = 0, lastTrigger = 0, triggers = [], open = false, pending = null;
-  let lastY = scrollY, lastMove = Date.now(), hoverEl = null, sense = null, img = 0, hasImg = 0;
+  let lastY = scrollY, lastMove = Date.now(), hoverEl = null, sense = null, img = 0, hasImg = 0, vis = null;
+  const vecs = new Map(); // 썸네일 주소 → 특징 숫자 (이 탭의 메모리에만)
+  let seeing = PULL.visual(state.samples);
   const reset = () => (w = { dwell: 0, dist: 0, back: 0, pause: 0, rewind: 0, hover: 0, still: 0, keys: 0, recent: [], gazeHold: 0 });
   reset();
 
@@ -60,6 +62,7 @@
         hr: live.hr || 0, hrv: live.hrv || 0, hasHr: live.hasHr ? 1 : 0,
       },
       text: PULL.textBins(document.title),
+      ...(vis && { vis }),
     };
   }
 
@@ -90,7 +93,7 @@
   async function record(snap, y, src) {
     state.samples.push({ t: Date.now(), y, src, ...snap });
     const n = state.samples.length;
-    if (n % 10 === 0) { state.eval = PULL.evaluate(state.samples); state.model = n >= 30 ? PULL.train(state.samples) : null; }
+    if (n % 10 === 0) { state.eval = PULL.evaluate(state.samples); state.model = n >= 30 ? PULL.train(state.samples) : null; seeing = PULL.visual(state.samples); }
     await save();
   }
 
@@ -138,13 +141,47 @@
     if (a === '한 시간 끄기') { state.snooze = Date.now() + 3600000; await save(); }
   }
 
+  const src = (el) => el.currentSrc || el.poster || el.src;
   async function score() {
-    if (!on.pullImage) return;
-    const urls = media().map(({ el }) => el.currentSrc || el.poster || el.src).filter((u) => /^https:/.test(u)).slice(0, 4);
-    if (!urls.length) { img = 0; return; }
+    if (!on.pullImage && !on.pullVeil) return;
+    // 마우스를 올렸거나 눈이 머문 그림을 먼저, 그다음 화면에 보이는 그림
+    const shown = media().map(({ el }) => el), look = shown.find((el) => el === lastGazeEl || el === hoverEl || hoverEl?.contains?.(el));
+    const urls = [...new Set([look, ...shown].filter(Boolean).map(src).filter((u) => /^https:/.test(u)))].slice(0, on.pullVeil ? 12 : 4);
+    if (!urls.length) { img = 0; vis = null; return; }
     const r = await chrome.runtime.sendMessage({ ffa: 'score', urls }).catch(() => null);
-    if (r?.ok) { img = +r.score.toFixed(3); hasImg = 1; }
+    if (!r?.ok) return;
+    img = +r.score.toFixed(3); hasImg = 1;
+    for (const it of r.items || []) vecs.set(it.url, it.vec);
+    const main = (look && r.items?.find((it) => it.url === src(look))) || [...(r.items || [])].sort((a, b) => b.score - a.score)[0];
+    vis = main?.vec || null;
+    veil(shown);
   }
+
+  // 붙들리기 전에: 내 그림 모델이 확신하는 썸네일만 옅게. 올려 두면 원래대로.
+  // 효과를 확인하려고 후보의 절반만 가리고, 눌렀는지를 둘 다 셉니다.
+  const coin = (u) => [...u].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % 2;
+  function veil(shown) {
+    if (!on.pullVeil || !seeing.use) return;
+    for (const el of shown) {
+      const u = src(el), v = vecs.get(u);
+      if (!v || el._ffaVeil === u) continue;
+      el._ffaVeil = u;
+      el.style.filter = '';
+      if (PULL.predict(seeing.model, { f: {}, vis: v }) < seeing.threshold) { delete el.dataset.ffaPick; continue; }
+      const hide = coin(u) === 1;
+      el.dataset.ffaPick = hide ? 'veiled' : 'open';
+      if (!hide) continue;
+      el.style.filter = 'grayscale(1) blur(6px)';
+      el.addEventListener('mouseenter', () => (el.style.filter = ''));
+      el.addEventListener('mouseleave', () => { if (el.dataset.ffaPick === 'veiled') el.style.filter = 'grayscale(1) blur(6px)'; });
+    }
+  }
+  addEventListener('click', (e) => {
+    const hit = e.target.closest?.('[data-ffa-pick]') || e.target.closest?.('a')?.querySelector('[data-ffa-pick]');
+    if (!hit) return;
+    state.events.push({ t: Date.now(), veil: hit.dataset.ffaPick });
+    save();
+  }, true);
 
   let ticks = 0, lastGazeEl = null;
   async function second() {
@@ -153,7 +190,7 @@
     if (!state.sessionStart || now - (state.lastSeen || 0) > 600000) state.sessionStart = now;
     state.lastSeen = now;
     const path = location.pathname + location.search;
-    if (path !== view) { settle(); streak = /^\/(shorts|reels?)\//.test(location.pathname) ? streak + 1 : 0; view = path; reset(); img = 0; }
+    if (path !== view) { settle(); streak = /^\/(shorts|reels?)\//.test(location.pathname) ? streak + 1 : 0; view = path; reset(); img = 0; vis = null; }
     ticks++; w.dwell++;
     const moved = Math.abs(scrollY - (w.y ?? scrollY)); w.y = scrollY;
     w.recent.push(moved); if (w.recent.length > 10) w.recent.shift();
