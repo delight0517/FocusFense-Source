@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'adaptive_home_choice.dart';
 import 'package:go_router/go_router.dart';
 
 import '../data/schedule_domain_presets.dart';
@@ -42,6 +43,7 @@ class FocusHomeScreen extends StatefulWidget {
 }
 
 class _FocusHomeScreenState extends State<FocusHomeScreen> with SingleTickerProviderStateMixin {
+  int _homeFlow = 0;
   final LocalDatabase _db = LocalDatabase.instance;
   final LockPolicyService _lockPolicy = LockPolicyService.instance;
   final TextEditingController _quickBlockCtrl = TextEditingController();
@@ -409,11 +411,12 @@ class _FocusHomeScreenState extends State<FocusHomeScreen> with SingleTickerProv
               ),
         ),
         const SizedBox(height: 16),
-        const ExpeditionStatusHomeCard(),
+        AdaptiveHomeChoice(onChanged: (v) => setState(() => _homeFlow = v)),
+        if (_homeFlow != 1) const ExpeditionStatusHomeCard(),
         const SizedBox(height: 12),
         const RewardDelayGateCard(),
         const SizedBox(height: 12),
-        const RollingRewardModeCard(),
+        if (_homeFlow != 1 && _homeFlow != 2) const RollingRewardModeCard(),
         const SizedBox(height: 12),
         const BlockingEcosystemHomeCard(),
         const SizedBox(height: 12),
@@ -441,7 +444,7 @@ class _FocusHomeScreenState extends State<FocusHomeScreen> with SingleTickerProv
         const SizedBox(height: 14),
         const BrowserLossManagerCard(),
         const SizedBox(height: 12),
-        const AiebCompanionCard(),
+        if (_homeFlow != 1) const AiebCompanionCard(),
         const SizedBox(height: 20),
         Text(
           '빠른 차단',
@@ -591,13 +594,15 @@ class _FocusHomeScreenState extends State<FocusHomeScreen> with SingleTickerProv
           ),
           const SizedBox(height: 10),
           const _CoreScopeBanner(),
+          if (!Platform.isMacOS) AdaptiveHomeChoice(onChanged: (v) => setState(() => _homeFlow = v)),
           if (Platform.isMacOS) ...<Widget>[
             const SizedBox(height: 12),
-            const ExpeditionStatusHomeCard(),
+            AdaptiveHomeChoice(onChanged: (v) => setState(() => _homeFlow = v)),
+        if (_homeFlow != 1) const ExpeditionStatusHomeCard(),
         const SizedBox(height: 12),
         const RewardDelayGateCard(),
         const SizedBox(height: 12),
-        const RollingRewardModeCard(),
+        if (_homeFlow != 1 && _homeFlow != 2) const RollingRewardModeCard(),
             const SizedBox(height: 12),
             const BlockingEcosystemHomeCard(),
             const SizedBox(height: 12),
@@ -606,7 +611,7 @@ class _FocusHomeScreenState extends State<FocusHomeScreen> with SingleTickerProv
           const SizedBox(height: 12),
           const BrowserLossManagerCard(),
           const SizedBox(height: 12),
-          const AiebCompanionCard(),
+          if (_homeFlow != 1) const AiebCompanionCard(),
           const SizedBox(height: 16),
           _OnboardingSlides(
             controller: _guideController,
