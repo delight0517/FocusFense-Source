@@ -18,11 +18,30 @@
       await chrome.storage.local.set({ ffaOn: on, ffaCfg: cfg });
     };
   }
-  for (const id of ['wake', 'riskFrom', 'riskTo', 'limit', 'note']) {
+  for (const id of ['wake', 'riskFrom', 'riskTo', 'limit', 'note', 'todo']) {
     const input = document.getElementById(id);
-    input.value = cfg[id];
+    input.value = cfg[id] ?? '';
     input.onchange = () => { cfg[id] = input.value; chrome.storage.local.set({ ffaCfg: cfg }); };
   }
+  // 설치 점검: 실제로 도는지 하나씩 확인합니다.
+  const check = document.getElementById('check');
+  if (check) check.onclick = async () => {
+    const out = document.getElementById('checks');
+    out.textContent = '';
+    const row = (name, ok, hint) => el('li', `${ok ? '됨' : '안 됨'} · ${name}${ok ? '' : ' — ' + hint}`, out);
+    const now = Date.now();
+    const { ffaOn = {}, ffaAlive = 0, ffaSense } = await chrome.storage.local.get(['ffaOn', 'ffaAlive', 'ffaSense']);
+    row('끌림 알아채기 켜짐', !!ffaOn.pull, '위에서 켜세요');
+    row('YouTube·Instagram에서 신호 모으기(최근 10분)', now - ffaAlive < 600000, '켠 뒤 YouTube 탭을 새로고침하고 1분 보세요');
+    const live = ffaSense && now - ffaSense.at < 5000;
+    row('카메라 시선(선택)', !!(live && ffaSense.gaze), '센서 창에서 카메라를 켜고 점을 맞추세요');
+    row('심박계(선택)', !!(live && ffaSense.hasHr), '센서 창에서 연결하세요');
+    row('이동길 지도 권한(선택)', !!(await chrome.permissions?.contains({ permissions: ['history', 'webNavigation'] })), '지도 창에서 허용하세요');
+    const wait = el('li', '그림 점수 AI 확인 중…', out);
+    const r = await chrome.runtime.sendMessage({ ffa: 'score', urls: ['https://i.ytimg.com/vi/jNQXAC9IVRw/default.jpg'] }).catch(() => null);
+    wait.remove();
+    row('그림 점수 AI', !!r?.ok, '인터넷 연결을 확인하고 확장을 새로고침하세요');
+  };
   const status = document.getElementById('pullStatus');
   if (status && typeof PULL !== 'undefined') {
     const { ffaPull } = await chrome.storage.local.get('ffaPull');
@@ -35,6 +54,9 @@
     if (v.ready) lines.push(`그림만 보고 맞히기(AUC): 내 그림 모델 ${v.auc.toFixed(2)}, 누구에게나 같은 자극 점수 ${v.generic.toFixed(2)}. ` + (v.use ? '내 그림 모델을 씁니다.' : '아직 낫지 않아 쓰지 않습니다.'));
     const clicks = (k) => (ffaPull?.events || []).filter((x) => x.veil === k).length;
     if (clicks('veiled') + clicks('open')) lines.push(`후보 썸네일을 누른 수: 가린 것 ${clicks('veiled')}, 안 가린 것 ${clicks('open')} (가린 쪽이 더 많으면 끄세요)`);
+    const names = { ask: '질문', breath: '10초 숨', close: '바로 닫기' };
+    const byStyle = Object.entries(names).map(([k, n]) => { const a = (ffaPull?.events || []).filter((x) => x.shown && x.style === k); return a.length ? `${n} ${Math.round(a.reduce((s, x) => s + x.stay, 0) / a.length)}초(${a.length}번)` : ''; }).filter(Boolean);
+    if (byStyle.length > 1) lines.push(`방식별 그 뒤 머문 시간: ${byStyle.join(', ')} (짧을수록 잘 들은 것, 수십 번 모이기 전에는 참고만)`);
     lines.push(`그 뒤 머문 시간: 멈춤 창 ${stay(true)}, 안 띄움 ${stay(false)}`);
     status.style.whiteSpace = 'pre-line';
     status.textContent = lines.join('\n');

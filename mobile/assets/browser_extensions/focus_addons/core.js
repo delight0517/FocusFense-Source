@@ -5,6 +5,8 @@ var FFA = {
     ['pullImage', '끌림 알아채기(실험)', '썸네일 자극 점수를 기기 안 AI로 계산(점수만 저장)'],
     ['pullVeil', '끌림 알아채기(실험)', '내 답으로 배운 그림 모델이 통과하면, 붙들릴 것 같은 썸네일만 미리 옅게(올리면 보임)'],
     ['pullPractice', '끌림 알아채기(실험)', '답이 모이기 전에도 45초 머물면 멈춤 창 미리 써 보기'],
+    ['pauseCompare', '끌림 알아채기(실험)', '멈춤 창 방식(질문·10초 숨·바로 닫기)을 섞어 나에게 듣는 것 비교'],
+    ['veilStrong', '끌림 알아채기(실험)', '자극 점수가 높은 썸네일은 처음부터 흐리게(올려도 안 보임)'],
     ['calmTitles', '화면 정리', '제목의 !!! ??? 이모지와 대문자 낚시를 차분하게'],
     ['grayThumbs', '화면 정리', '썸네일을 흑백으로'],
     ['blurThumbs', '화면 정리', '마우스를 올리기 전까지 썸네일 흐리게'],
@@ -41,6 +43,15 @@ var FFA = {
   calm: (t) => {
     let s = t.replace(/[\p{Extended_Pictographic}\uFE0F]/gu, '').replace(/([!?！？])[!?！？\s]*(?=[!?！？])/g, '').replace(/[!！]+/g, '').replace(/\s{2,}/g, ' ').trim();
     return s.replace(/\b[A-Z]{4,}\b/g, (w) => w[0] + w.slice(1).toLowerCase()) || t;
+  },
+  // 할 일 한 줄: "9-18 보고서 https://…" (시간대와 주소는 없어도 됨)
+  todoFor: (text, hour) => {
+    const items = String(text || '').split('\n').map((line) => {
+      const m = line.trim().match(/^(?:(\d{1,2})\s*-\s*(\d{1,2})\s+)?(.*?)\s*(https?:\/\/\S+)?$/);
+      return m && { from: m[1], to: m[2], name: m[3], url: m[4] || '' };
+    }).filter((t) => t && (t.name || t.url));
+    const timed = items.find((t) => t.from !== undefined && FFA.inRange(hour, +t.from, +t.to));
+    return timed || items.find((t) => t.from === undefined) || null;
   },
   day: (d) => `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`,
   night: (d) => d.getHours() < 5,

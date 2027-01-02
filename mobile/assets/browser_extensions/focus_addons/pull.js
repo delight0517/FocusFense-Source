@@ -66,7 +66,7 @@
     };
   }
 
-  function box(text, buttons, full) {
+  function box(text, buttons, full, wait = 0) {
     return new Promise((done) => {
       open = true;
       const b = document.createElement('div');
@@ -74,7 +74,7 @@
       b.style.cssText = full
         ? 'position:fixed;inset:0;z-index:2147483647;background:#1d2320;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;font:18px/1.6 system-ui;text-align:center;padding:24px'
         : 'position:fixed;right:16px;bottom:16px;z-index:2147483647;background:#1d2320;color:#fff;padding:12px 14px;border-radius:12px;font:14px/1.6 system-ui;box-shadow:0 4px 20px #0006';
-      const p = document.createElement('div'); p.textContent = text; b.append(p);
+      const p = document.createElement('div'); p.textContent = text; p.style.whiteSpace = 'pre-line'; b.append(p);
       const row = document.createElement('div'); b.append(row);
       const timer = full ? 0 : setTimeout(() => close(null), 30000);
       const close = (label) => { clearTimeout(timer); b.remove(); open = false; done(label); };
@@ -84,6 +84,8 @@
         btn.style.cssText = full && i ? 'margin:4px;padding:6px 10px;font:13px system-ui;color:#fff;background:transparent;border:1px solid #fff6;border-radius:8px'
           : 'margin:4px;padding:10px 18px;font:inherit;color:#000;background:#fff;border:0;border-radius:8px';
         btn.onclick = () => close(label);
+        // 숨 쉬기: ‘계속’만 잠깐 잠급니다. 닫기는 언제나 됩니다.
+        if (wait && label === '계속') { btn.disabled = true; setTimeout(() => (btn.disabled = false), wait * 1000); }
         row.append(btn);
       });
       document.body.append(b);
@@ -99,7 +101,7 @@
 
   function settle() { // 멈춤 창 판단 뒤 같은 화면에 더 머문 시간
     if (!pending) return;
-    state.events.push({ t: pending.t, shown: pending.shown, stay: Math.round((Date.now() - pending.t) / 1000) });
+    state.events.push({ t: pending.t, shown: pending.shown, style: pending.style, stay: Math.round((Date.now() - pending.t) / 1000) });
     pending = null;
     save();
   }
@@ -124,18 +126,32 @@
     return false;
   }
 
+  // 멈춤 방식 세 가지. ‘비교’를 켜면 섞어서 띄우고, 그 뒤 머문 시간을 방식별로 봅니다.
+  const STYLES = ['ask', 'breath', 'close'];
+  const reason = (snap) => (state.eval?.ready && state.eval.useModel && state.model ? PULL.why(state.model, snap) : '한 화면에 45초 넘게 머물러서');
+
+  // 닫기를 눌렀을 때: 적어 둔 할 일이 있으면 그리로 보냅니다.
+  async function leave() {
+    const todo = FFA.todoFor(cfg.todo, new Date().getHours());
+    if (todo?.url) return chrome.runtime.sendMessage({ ffa: 'go', url: todo.url });
+    if (todo) await box(`이제 할 일: ${todo.name}`, ['하러 가기'], true);
+    chrome.runtime.sendMessage({ ffa: 'close' });
+  }
+
   async function nudge(snap) {
     const now = Date.now();
     triggers = triggers.filter((t) => now - t < 3600000);
     if (triggers.length >= 3 || now - lastTrigger < 300000 || (state.snooze || 0) > now) return;
     triggers.push(now); lastTrigger = now;
     const show = !state.eval?.ready || Math.random() < 0.5; // 효과 비교: 검증 뒤에는 절반만 띄움
-    pending = { t: now, shown: show };
+    const style = on.pauseCompare ? STYLES[Math.floor(Math.random() * STYLES.length)] : 'ask';
+    pending = { t: now, shown: show, style };
     if (!show) return;
     const playing = $('video').filter((v) => !v.paused);
     playing.forEach((v) => v.pause());
-    const a = await box('잠깐, 지금 보는 것이 찾던 것인가요?', ['닫기', '계속', '아니에요', '한 시간 끄기'], true);
-    if (a === '닫기') { settle(); chrome.runtime.sendMessage({ ffa: 'close' }); return; }
+    const q = { ask: '잠깐, 지금 보는 것이 찾던 것인가요?', breath: '10초만 천천히 숨 쉬어 볼까요?', close: '여기서 닫아도 괜찮아요.' }[style];
+    const a = await box(`${q}\n(${reason(snap)} 떴어요)`, ['닫기', '계속', '아니에요', '한 시간 끄기'], true, style === 'breath' ? 10 : 0);
+    if (a === '닫기') { settle(); await leave(); return; }
     playing.forEach((v) => v.play()?.catch(() => {}));
     if (a === '아니에요') await record(snap, 0, 'overlay');
     if (a === '한 시간 끄기') { state.snooze = Date.now() + 3600000; await save(); }
@@ -143,10 +159,10 @@
 
   const src = (el) => el.currentSrc || el.poster || el.src;
   async function score() {
-    if (!on.pullImage && !on.pullVeil) return;
+    if (!on.pullImage && !on.pullVeil && !on.veilStrong) return;
     // 마우스를 올렸거나 눈이 머문 그림을 먼저, 그다음 화면에 보이는 그림
     const shown = media().map(({ el }) => el), look = shown.find((el) => el === lastGazeEl || el === hoverEl || hoverEl?.contains?.(el));
-    const urls = [...new Set([look, ...shown].filter(Boolean).map(src).filter((u) => /^https:/.test(u)))].slice(0, on.pullVeil ? 12 : 4);
+    const urls = [...new Set([look, ...shown].filter(Boolean).map(src).filter((u) => /^https:/.test(u)))].slice(0, on.pullVeil || on.veilStrong ? 12 : 4);
     if (!urls.length) { img = 0; vis = null; return; }
     const r = await chrome.runtime.sendMessage({ ffa: 'score', urls }).catch(() => null);
     if (!r?.ok) return;
@@ -154,7 +170,20 @@
     for (const it of r.items || []) vecs.set(it.url, it.vec);
     const main = (look && r.items?.find((it) => it.url === src(look))) || [...(r.items || [])].sort((a, b) => b.score - a.score)[0];
     vis = main?.vec || null;
+    for (const it of r.items || []) if (it.score >= STRONG) strong.add(it.url);
     veil(shown);
+    veilStrong(shown);
+  }
+
+  const STRONG = 0.6, strong = new Set();
+  function veilStrong(shown) {
+    if (!on.veilStrong) return;
+    for (const el of shown) {
+      const hide = strong.has(src(el));
+      if (hide) el.style.filter = 'grayscale(1) blur(14px)';
+      else if (el._ffaStrong) el.style.filter = '';
+      el._ffaStrong = hide;
+    }
   }
 
   // 붙들리기 전에: 내 그림 모델이 확신하는 썸네일만 옅게. 올려 두면 원래대로.
@@ -162,6 +191,7 @@
   const coin = (u) => [...u].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % 2;
   function veil(shown) {
     if (!on.pullVeil || !seeing.use) return;
+    shown = shown.filter((el) => !(on.veilStrong && strong.has(src(el))));
     for (const el of shown) {
       const u = src(el), v = vecs.get(u);
       if (!v || el._ffaVeil === u) continue;
@@ -204,7 +234,8 @@
       w.gazeHold = hit && hit === lastGazeEl ? w.gazeHold + 1 : 0;
       lastGazeEl = hit;
     }
-    if (ticks % 8 === 1) await score();
+    if (ticks % (on.veilStrong ? 2 : 8) === 1) await score();
+    if (ticks % 30 === 1) chrome.storage.local.set({ ffaAlive: now }); // 설정의 ‘설치 점검’이 읽습니다
     if (open || document.getElementById('ffa-card')) return;
     if (!state.nextAsk) state.nextAsk = now + (3 + Math.random() * 12) * 60000;
     if (now >= state.nextAsk) return ask();

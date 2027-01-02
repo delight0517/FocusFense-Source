@@ -7,6 +7,7 @@ async function ensureOffscreen() {
 }
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg.ffa === 'close' && sender.tab) chrome.tabs.remove(sender.tab.id);
+  if (msg.ffa === 'go' && sender.tab && /^https?:\/\//.test(msg.url)) chrome.tabs.update(sender.tab.id, { url: msg.url });
   if (msg.ffa === 'score') {
     const urls = msg.urls.filter((u) => /^https:\/\/[^/]*(\.ytimg\.com|\.cdninstagram\.com|\.fbcdn\.net)\//.test(u));
     ensureOffscreen().then(() => chrome.runtime.sendMessage({ ffa: 'offscreenScore', urls })).then(reply, () => reply({ ok: false }));
